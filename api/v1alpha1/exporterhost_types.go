@@ -17,6 +17,8 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"regexp"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -25,7 +27,7 @@ type ExporterHostSpec struct {
 	// LocationRef references the physical location of the exporter host.
 	LocationRef LocationRef `json:"locationRef,omitempty"`
 
-	// ContainerImage is the container image to be used for the exporter.
+	// ContainerImage is the bootc OS image for the exporter host.
 	ContainerImage string `json:"containerImage,omitempty"`
 
 	// Addresses is a list of network addresses for the exporter host.
@@ -52,6 +54,8 @@ type FlightCtlDevice struct {
 	// device by a label, such as the alias label that the agent sets to the hostname.
 	// +kubebuilder:validation:MinProperties=1
 	DeviceSelector map[string]string `json:"deviceSelector"`
+	// ManageBootc rolls out the host OS image after draining its exporters.
+	ManageBootc bool `json:"manageBootc,omitempty"`
 }
 
 type SSHCredentials struct {
@@ -129,4 +133,15 @@ type ExporterHostList struct {
 
 func init() {
 	SchemeBuilder.Register(&ExporterHost{}, &ExporterHostList{})
+}
+
+var bootcImagePattern = regexp.MustCompile(`^\S+@(sha256:[a-f0-9]{64})$`)
+
+// BootcImageDigest returns the pinned OS image digest, or an empty string for an unpinned image.
+func (host *ExporterHost) BootcImageDigest() string {
+	matches := bootcImagePattern.FindStringSubmatch(host.Spec.ContainerImage)
+	if matches == nil {
+		return ""
+	}
+	return matches[1]
 }

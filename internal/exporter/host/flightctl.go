@@ -44,7 +44,7 @@ func (e *ExporterHostSyncer) newFlightctlClient() (*flightctl.Client, error) {
 // syncFlightctlHost renders the exporters of a host and hands their files to flightctl.
 // The host is updated in one step, so one exporter that fails to render holds back the whole host.
 func (e *ExporterHostSyncer) syncFlightctlHost(
-	flightctlClient func() (*flightctl.Client, error), w hostWork, out *OutputBuffer,
+	ctx context.Context, flightctlClient func() (*flightctl.Client, error), w hostWork, out *OutputBuffer,
 ) error {
 	client, err := flightctlClient()
 	if err != nil {
@@ -64,8 +64,11 @@ func (e *ExporterHostSyncer) syncFlightctlHost(
 		exporters = append(exporters, files)
 	}
 
-	selector := w.host.Spec.Management.FlightCtl.DeviceSelector
-	return applyFlightctlFiles(context.Background(), client, selector, exporters, e.dryRun, out)
+	management := w.host.Spec.Management.FlightCtl
+	if management.ManageBootc {
+		return e.rolloutFlightctlBootc(ctx, client, w, exporters, out)
+	}
+	return applyFlightctlFiles(ctx, client, management.DeviceSelector, exporters, e.dryRun, out)
 }
 
 // applyFlightctlFiles puts the files of the given exporters into the spec of the selected device.
@@ -83,35 +86,35 @@ func applyFlightctlFiles(
 	if err != nil {
 		return err
 	}
-	name := device.Metadata.Name
-	if device.Metadata.Owner != "" {
-		return fmt.Errorf("flightctl device %s is owned by %s: flightctl takes the spec of such a device "+
-			"from the fleet template and rejects changes to the device", name, device.Metadata.Owner)
+	if err := requireStandaloneDevice(device); err != nil {
+		return err
 	}
+	return updateFlightctlFiles(ctx, client, device, exporters, dryRun, out)
+}
 
+func requireStandaloneDevice(device *flightctl.Device) error {
+	if device.Metadata.Owner == "" {
+		return nil
+	}
+	return fmt.Errorf("flightctl device %s is owned by %s: flightctl takes the spec of such a device "+
+		"from the fleet template and rejects changes to the device", device.Metadata.Name, device.Metadata.Owner)
+}
+
+// updateFlightctlFiles puts the files of the given exporters into the spec of a standalone device.
+func updateFlightctlFiles(ctx context.Context, client *flightctl.Client, device *flightctl.Device,
+	exporters []template.ExporterHostFiles, dryRun bool, out *OutputBuffer) error {
 	current, others, err := flightctl.SplitConfig(device.Config())
 	if err != nil {
 		return err
 	}
 
-	var set []flightctl.File
-	var remove []string
-	for _, exporter := range exporters {
-		for _, file := range []template.HostFile{exporter.ContainerUnit, exporter.ServiceUnit, exporter.Config} {
-			if file.Content == "" {
-				remove = append(remove, file.Path)
-				continue
-			}
-			set = append(set, flightctl.File{Path: file.Path, Content: file.Content, Mode: int(file.Mode)})
-		}
-	}
-	desired := flightctl.MergeFiles(current, set, remove)
-
+	desired := mergeExporterFiles(current, exporters)
 	if !printFileChanges(current, desired, out) {
 		return nil
 	}
 	out.MarkChanged()
 
+	name := device.Metadata.Name
 	if dryRun {
 		out.Printf("        📄 Would update flightctl device %s\n", name)
 		return nil
@@ -126,6 +129,21 @@ func applyFlightctlFiles(
 	}
 	out.Printf("        ✅ flightctl device %s updated, its agent applies the change on its next sync\n", name)
 	return nil
+}
+
+func mergeExporterFiles(current []flightctl.File, exporters []template.ExporterHostFiles) []flightctl.File {
+	var set []flightctl.File
+	var remove []string
+	for _, exporter := range exporters {
+		for _, file := range []template.HostFile{exporter.ContainerUnit, exporter.ServiceUnit, exporter.Config} {
+			if file.Content == "" {
+				remove = append(remove, file.Path)
+				continue
+			}
+			set = append(set, flightctl.File{Path: file.Path, Content: file.Content, Mode: int(file.Mode)})
+		}
+	}
+	return flightctl.MergeFiles(current, set, remove)
 }
 
 // printFileChanges describes how desired differs from current and reports whether it does.

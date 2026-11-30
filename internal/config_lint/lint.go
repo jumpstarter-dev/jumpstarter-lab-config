@@ -6,6 +6,7 @@ import (
 
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/config"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/template"
+	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/templating"
 )
 
 // Validate checks the loaded configuration for errors and prints a summary.
@@ -70,6 +71,19 @@ func validateExporterHostManagement(cfg *config.Config) map[string][]error {
 		if len(flightCtl.DeviceSelector) == 0 {
 			errorsByFile[sourceFile] = append(errorsByFile[sourceFile], fmt.Errorf(
 				"ExporterHost %s: management.flightctl.deviceSelector needs at least one label", name))
+		}
+		if flightCtl.ManageBootc {
+			hostCopy := host.DeepCopy()
+			tapplier, err := templating.NewTemplateApplier(cfg, nil)
+			if err == nil {
+				err = tapplier.Apply(hostCopy)
+			}
+			if err != nil {
+				errorsByFile[sourceFile] = append(errorsByFile[sourceFile], fmt.Errorf("ExporterHost %s: %w", name, err))
+			} else if hostCopy.BootcImageDigest() == "" {
+				errorsByFile[sourceFile] = append(errorsByFile[sourceFile], fmt.Errorf(
+					"ExporterHost %s: management.flightctl.manageBootc requires spec.containerImage pinned to a sha256 digest", name))
+			}
 		}
 		if host.Spec.Management.SSH != nil {
 			errorsByFile[sourceFile] = append(errorsByFile[sourceFile], fmt.Errorf(

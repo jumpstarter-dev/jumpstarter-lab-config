@@ -65,6 +65,10 @@ func (i *Instance) updateExporter(ctx context.Context, oldExporter, exporter *v1
 		// Prepare metadata (annotations, namespace, etc.)
 		// For updates, we want to preserve existing annotations and merge new ones
 		i.prepareMetadata(&updatedExporter.ObjectMeta, exporter.Annotations)
+		delete(updatedExporter.Annotations, bootcDrainAnnotation)
+		if target := latestExporter.Annotations[bootcDrainAnnotation]; target != "" {
+			holdExporterForBootc(updatedExporter, target)
+		}
 
 		// Only print diff on first attempt to avoid spam
 		if attempt == 0 {
@@ -120,6 +124,7 @@ func (i *Instance) updateExporter(ctx context.Context, oldExporter, exporter *v1
 func (i *Instance) createExporter(ctx context.Context, exporter *v1alpha1.Exporter) error {
 	// Prepare metadata (annotations, namespace, etc.)
 	i.prepareMetadata(&exporter.ObjectMeta, exporter.Annotations)
+	delete(exporter.Annotations, bootcDrainAnnotation)
 
 	if i.dryRun {
 		fmt.Printf("➕ [%s] Would create exporter %s in namespace %s\n", i.config.Name, exporter.Name, exporter.Namespace)
@@ -202,13 +207,17 @@ func (i *Instance) deleteExporter(ctx context.Context, name string) error {
 		return nil
 	}
 
+	if exporter.Annotations[bootcDrainAnnotation] != "" {
+		return fmt.Errorf("exporter %s is held for a bootc rollout", name)
+	}
+
 	if i.dryRun {
 		fmt.Printf("🗑️ [%s] Would delete exporter %s in namespace %s\n", i.config.Name, name, namespace)
 		return nil
 	}
 
 	fmt.Printf("🗑️ [%s] Deleting exporter %s in namespace %s\n", i.config.Name, name, namespace)
-	return i.client.Delete(ctx, exporter)
+	return i.client.Delete(ctx, exporter, client.Preconditions{ResourceVersion: &exporter.ResourceVersion})
 }
 
 // formatCredentialsYAML formats credentials in YAML format for easy copy&paste

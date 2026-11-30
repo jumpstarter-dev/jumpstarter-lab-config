@@ -46,8 +46,8 @@ spec:
                   type: string
                 type: array
               containerImage:
-                description: ContainerImage is the container image to be used for
-                  the exporter.
+                description: ContainerImage is the bootc OS image for the exporter
+                  host.
                 type: string
               locationRef:
                 description: LocationRef references the physical location of the exporter
@@ -80,6 +80,10 @@ spec:
                           device by a label, such as the alias label that the agent sets to the hostname.
                         minProperties: 1
                         type: object
+                      manageBootc:
+                        description: ManageBootc rolls out the host OS image after
+                          draining its exporters.
+                        type: boolean
                     required:
                     - deviceSelector
                     type: object

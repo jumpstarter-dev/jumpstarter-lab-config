@@ -130,3 +130,39 @@ func TestClientConfigWithoutToken(t *testing.T) {
 	_, err := NewClientFromConfigFile(path)
 	assert.ErrorContains(t, err, "has no token")
 }
+
+func TestUpdateDeviceSetsConfigAndOSInOnePatch(t *testing.T) {
+	const image = "quay.io/lab/bootc@sha256:desired"
+	var body []byte
+	server := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+	}))
+	defer server.Close()
+
+	device := &Device{
+		Metadata: DeviceMetadata{Name: "abc123", ResourceVersion: "7"},
+		Spec:     &DeviceSpec{OS: &DeviceOS{Image: "quay.io/lab/bootc:old"}},
+	}
+	config := []json.RawMessage{json.RawMessage(`{"name":"jumpstarter-exporters","inline":[]}`)}
+	require.NoError(t, newTestClient(t, server, "").UpdateDevice(t.Context(), device, config, image))
+
+	assert.JSONEq(t, `[{"op":"test","path":"/metadata/resourceVersion","value":"7"},
+		{"op":"add","path":"/spec/config","value":[{"name":"jumpstarter-exporters","inline":[]}]},
+		{"op":"add","path":"/spec/os/image","value":"`+image+`"}]`, string(body))
+}
+
+func TestGetDeviceInOrganization(t *testing.T) {
+	var request *http.Request
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		request = r
+		_, _ = io.WriteString(w, `{"metadata":{"name":"abc123"}}`)
+	}))
+	defer server.Close()
+
+	device, err := newTestClient(t, server, "org-1").GetDevice(context.Background(), "abc123")
+	require.NoError(t, err)
+
+	assert.Equal(t, "/api/v1/devices/abc123", request.URL.Path)
+	assert.Equal(t, "org-1", request.URL.Query().Get("org_id"))
+	assert.Equal(t, "abc123", device.Metadata.Name)
+}

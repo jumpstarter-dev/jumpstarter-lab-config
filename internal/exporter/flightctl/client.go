@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -133,7 +134,8 @@ func NewClientFromConfigFile(path string) (*Client, error) {
 type Device struct {
 	Metadata DeviceMetadata `json:"metadata"`
 	// Spec is absent on a device that was never configured.
-	Spec *DeviceSpec `json:"spec"`
+	Spec   *DeviceSpec  `json:"spec"`
+	Status DeviceStatus `json:"status"`
 }
 
 // DeviceMetadata is the part of a device's metadata that we read.
@@ -149,6 +151,58 @@ type DeviceMetadata struct {
 type DeviceSpec struct {
 	// Config holds the config providers. Only ours is decoded; the rest is passed through untouched.
 	Config []json.RawMessage `json:"config"`
+	OS     *DeviceOS         `json:"os"`
+}
+
+type DeviceOS struct {
+	Image string `json:"image"`
+}
+
+type DeviceStatus struct {
+	OS struct {
+		ImageDigest string `json:"imageDigest"`
+	} `json:"os"`
+	Summary struct {
+		Status string `json:"status"`
+	} `json:"summary"`
+	Updated struct {
+		Status string `json:"status"`
+	} `json:"updated"`
+	Conditions []DeviceCondition `json:"conditions"`
+}
+
+// DeviceCondition is a condition the agent reports about the device, such as the state of an update.
+type DeviceCondition struct {
+	Type               string    `json:"type"`
+	Reason             string    `json:"reason"`
+	Message            string    `json:"message"`
+	LastTransitionTime time.Time `json:"lastTransitionTime"`
+}
+
+// UpdateFailedSince returns the message of an update that the agent reported as failed at or after
+// since. The agent does not retry such an update: it rolled the device back to what it ran before.
+func (d *Device) UpdateFailedSince(since time.Time) (string, bool) {
+	for _, condition := range d.Status.Conditions {
+		if condition.Type == "Updating" && condition.Reason == "Error" && !condition.LastTransitionTime.Before(since) {
+			return condition.Message, true
+		}
+	}
+	return "", false
+}
+
+func (d *Device) OSImage() string {
+	if d.Spec == nil || d.Spec.OS == nil {
+		return ""
+	}
+	return d.Spec.OS.Image
+}
+
+func (c *Client) GetDevice(ctx context.Context, name string) (*Device, error) {
+	var device Device
+	if err := c.get(ctx, "/api/v1/devices/"+url.PathEscape(name), nil, &device); err != nil {
+		return nil, err
+	}
+	return &device, nil
 }
 
 // Config returns the config providers of the device, none when it has no spec.
@@ -190,13 +244,32 @@ type patchOp struct {
 // SetDeviceConfig replaces the config providers of a device and leaves the rest of its spec alone.
 // It fails when the device changed since it was read, instead of overwriting that change.
 func (c *Client) SetDeviceConfig(ctx context.Context, device *Device, config []json.RawMessage) error {
-	unchanged := patchOp{Op: "test", Path: "/metadata/resourceVersion", Value: device.Metadata.ResourceVersion}
-	// A JSON patch "add" on an object member creates or replaces it, but it needs the parent to exist.
-	set := patchOp{Op: "add", Path: "/spec/config", Value: config}
-	if device.Spec == nil {
-		set = patchOp{Op: "add", Path: "/spec", Value: map[string]any{"config": config}}
+	return c.UpdateDevice(ctx, device, config, "")
+}
+
+// UpdateDevice patches the requested config and OS fields under one resource version precondition.
+// A nil config or empty image leaves that field alone.
+func (c *Client) UpdateDevice(ctx context.Context, device *Device, config []json.RawMessage, image string) error {
+	const add = "add"
+	ops := []patchOp{{Op: "test", Path: "/metadata/resourceVersion", Value: device.Metadata.ResourceVersion}}
+	fields := make(map[string]any)
+	if config != nil {
+		fields["config"] = config
+		ops = append(ops, patchOp{Op: add, Path: "/spec/config", Value: config})
 	}
-	return c.patch(ctx, "/api/v1/devices/"+url.PathEscape(device.Metadata.Name), []patchOp{unchanged, set})
+	if image != "" {
+		desiredOS := DeviceOS{Image: image}
+		fields["os"] = desiredOS
+		if device.Spec == nil || device.Spec.OS == nil {
+			ops = append(ops, patchOp{Op: add, Path: "/spec/os", Value: desiredOS})
+		} else {
+			ops = append(ops, patchOp{Op: add, Path: "/spec/os/image", Value: image})
+		}
+	}
+	if device.Spec == nil {
+		ops = append(ops[:1], patchOp{Op: add, Path: "/spec", Value: fields})
+	}
+	return c.patch(ctx, "/api/v1/devices/"+url.PathEscape(device.Metadata.Name), ops)
 }
 
 // get decodes the response to a GET of path into result.
@@ -223,7 +296,7 @@ func (c *Client) patch(ctx context.Context, path string, ops []patchOp) error {
 	if err != nil {
 		return fmt.Errorf("encoding flightctl patch: %w", err)
 	}
-	req, err := c.newRequest(ctx, http.MethodPatch, path, url.Values{}, bytes.NewReader(body))
+	req, err := c.newRequest(ctx, http.MethodPatch, path, nil, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -239,11 +312,13 @@ func (c *Client) patch(ctx context.Context, path string, ops []patchOp) error {
 func (c *Client) newRequest(
 	ctx context.Context, method, path string, query url.Values, body io.Reader,
 ) (*http.Request, error) {
+	params := url.Values{}
+	maps.Copy(params, query)
 	if c.organization != "" {
-		query.Set("org_id", c.organization)
+		params.Set("org_id", c.organization)
 	}
 	target := c.server.JoinPath(path)
-	target.RawQuery = query.Encode()
+	target.RawQuery = params.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, method, target.String(), body)
 	if err != nil {

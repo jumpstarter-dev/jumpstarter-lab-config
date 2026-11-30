@@ -409,13 +409,13 @@ When a run processes such a host, `apply` talks to the Flight Control API with t
 written by `flightctl login`
 (`--flightctl-config` selects another file). It puts the quadlet or systemd unit and the exporter
 config of every exporter on the host into one inline config provider named
-`jumpstarter-exporters` in the device spec. Other config providers, the OS image and the
+`jumpstarter-exporters` in the device spec. Other config providers and the
 applications of the device are left alone, and so are files of exporters that this run does not
 process. `--dry-run` shows the files that would change.
 
 What differs from SSH:
 
-* `jumpstarter-lab-config` does not restart anything. The Flight Control agent writes the files,
+* For configuration-only updates, the Flight Control agent writes the files,
   and the host image must carry an `afterUpdating` hook that reloads systemd and starts the
   exporter or sends it `SIGHUP`, so that a leased exporter restarts once the lease ends.
 * The device must not be owned by a fleet: Flight Control rejects spec changes for such a device.
@@ -425,10 +425,44 @@ What differs from SSH:
   spec in which two providers write the same path.
 * The exporter container image is not compared with the registry. Pin a tag or digest in the
   template to roll out a new image.
-* The OS image is not managed yet.
 * The Flight Control agent keeps writing the exporter config as it is in the device spec. An
   exporter that renews its token writes the new one to the same file and the agent overwrites it
   again, so run `apply` regularly to bring the current token back into the spec.
+
+### Lease-aware Flight Control OS updates
+
+Set `spec.management.flightctl.manageBootc: true` on a standalone Flight Control
+sidekick and pin `spec.containerImage` to the bootc image manifest digest for that
+host's architecture. Change that digest in Git to request a new OS image.
+The exporter service image is configured separately in the exporter template.
+
+When the deployment pipeline runs `apply`, it disables new regular leases for
+every exporter in the sidekick's inventory, including exporters omitted by an
+exporter filter. Then it waits for assigned leases and exporter lease hooks to
+finish. It submits the image and any exporter file changes to Flight Control
+in the same patch. Flight Control reboots the device. Once it reports the
+requested booted digest and is online and up to date, `apply` restores each
+exporter's Git-configured lease eligibility.
+
+`apply` does not drain a sidekick with an unmanaged exporter, or with an
+exporter that belongs to no Jumpstarter instance: it reports them and leaves
+the OS image alone, because the reboot would cut their leases. A sidekick is
+only rolled out when `apply` processes it, so a sidekick whose exporters are
+all filtered out, dead or unmanaged keeps its OS image.
+
+The pipeline's Jumpstarter credentials need permission to list leases in the
+exporter namespaces. The default rollout timeout is one hour per sidekick.
+Override it with `--bootc-rollout-timeout`. If a run stops while a sidekick is
+draining or updating, rerun `apply` to resume where it stopped; exporters that
+were already restored are not drained again. When Flight Control rolls an
+update back, `apply` stops waiting, reports the agent's error and leaves the
+exporters drained. Point `spec.containerImage` at an image that boots and rerun
+`apply`: the drain moves to the new image. `--dry-run` previews the rollout
+without changing lease eligibility.
+
+Jumpstarter's `--allow-disabled` override can create leases during maintenance.
+Keep it out of use on the sidekick while the rollout is in progress. Manage the
+sidekick's OS image through this apply path so every reboot goes through the drain.
 
 ## Design details
 

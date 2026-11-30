@@ -34,6 +34,7 @@ import (
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/config"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/ssh"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/template"
+	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/instance"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/templating"
 )
 
@@ -66,6 +67,8 @@ type ExporterHostSyncer struct {
 	parallelism          int
 	// flightctlConfigPath is the flightctl client config to use; empty means where the flightctl CLI keeps it.
 	flightctlConfigPath string
+	bootcTimeout        time.Duration
+	instances           map[string]*instance.Instance
 }
 
 func NewExporterHostSyncer(cfg *config.Config,
@@ -74,7 +77,9 @@ func NewExporterHostSyncer(cfg *config.Config,
 	dryRun, debugConfigs bool,
 	exporterFilter *regexp.Regexp,
 	parallelism int,
-	flightctlConfigPath string) *ExporterHostSyncer {
+	flightctlConfigPath string,
+	instances map[string]*instance.Instance,
+	bootcTimeout time.Duration) *ExporterHostSyncer {
 	return &ExporterHostSyncer{
 		cfg:                  cfg,
 		tapplier:             tapplier,
@@ -84,6 +89,8 @@ func NewExporterHostSyncer(cfg *config.Config,
 		exporterFilter:       exporterFilter,
 		parallelism:          parallelism,
 		flightctlConfigPath:  flightctlConfigPath,
+		instances:            instances,
+		bootcTimeout:         bootcTimeout,
 		// this provides 10 minutes of retries with a max delay of 120 seconds
 		retryConfig: RetryConfig{
 			MaxAttempts:       9,
@@ -95,12 +102,12 @@ func NewExporterHostSyncer(cfg *config.Config,
 }
 
 // isExporterInstanceDead checks if an exporter instance is marked as dead via annotation
-func isExporterInstanceDead(instance *api.ExporterInstance) (bool, string) {
-	return instance.IsDead()
+func isExporterInstanceDead(exporter *api.ExporterInstance) (bool, string) {
+	return exporter.IsDead()
 }
 
-func isExporterInstanceUnmanaged(instance *api.ExporterInstance) (bool, string) {
-	return instance.IsUnmanaged()
+func isExporterInstanceUnmanaged(exporter *api.ExporterInstance) (bool, string) {
+	return exporter.IsUnmanaged()
 }
 
 func deadReason(annotation string) string {
@@ -332,6 +339,7 @@ type hostWork struct {
 	host             *api.ExporterHost
 	hostName         string
 	instances        []*api.ExporterInstance
+	allInstances     []*api.ExporterInstance
 	totalInstances   int
 	skippedInstances []string
 	skippedOutput    string
@@ -522,7 +530,7 @@ func (e *ExporterHostSyncer) processRetryGroup(items []RetryItem, out *OutputBuf
 }
 
 // SyncExporterHosts synchronizes exporter hosts via SSH or flightctl, processing hosts in parallel.
-func (e *ExporterHostSyncer) SyncExporterHosts() error {
+func (e *ExporterHostSyncer) SyncExporterHosts(ctx context.Context) error {
 	fmt.Print("\n🔄 Syncing exporter hosts ===========================\n")
 
 	printer := NewSyncPrinter()
@@ -555,6 +563,7 @@ func (e *ExporterHostSyncer) SyncExporterHosts() error {
 			host:             hostCopy,
 			hostName:         host.Name,
 			instances:        filteredInstances,
+			allInstances:     exporterInstances,
 			totalInstances:   filterOut.instanceCount,
 			skippedInstances: filterOut.skippedInstances,
 			skippedOutput:    filterOut.buf.String(),
@@ -600,11 +609,11 @@ func (e *ExporterHostSyncer) SyncExporterHosts() error {
 			return nil
 		})
 	}
-	// A flightctl update is one API call per host, so it is not retried: a failure is final for this run
+	// Retry a failed Flight Control rollout by rerunning apply.
 	for _, w := range flightctlWork {
 		g.Go(func() error {
 			out := w.newOutput(w.hostName + " (flightctl)")
-			if err := e.syncFlightctlHost(flightctlClient, w, out); err != nil {
+			if err := e.syncFlightctlHost(ctx, flightctlClient, w, out); err != nil {
 				out.Printf("    ❌ Failed to sync via flightctl: %v\n", err)
 				out.MarkError()
 				resultsMu.Lock()
