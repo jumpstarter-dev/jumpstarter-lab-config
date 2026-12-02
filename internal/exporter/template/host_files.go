@@ -3,8 +3,11 @@ package template
 import (
 	"fmt"
 	"io/fs"
+	"path"
+	"strings"
 
 	v1alpha1 "github.com/jumpstarter-dev/jumpstarter-lab-config/api/v1alpha1"
+	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/config"
 )
 
 // HostFile is a file an exporter needs on its host. Empty Content means the file must not exist.
@@ -53,4 +56,33 @@ func HostFiles(exporterConfig *v1alpha1.ExporterConfigTemplate) (ExporterHostFil
 			Mode: 0o600,
 		},
 	}, nil
+}
+
+// ExporterOfHostFile returns the exporter that a file at filePath belongs to, when HostFiles puts
+// files of exporters there.
+func ExporterOfHostFile(filePath string) (string, bool) {
+	name := strings.TrimSuffix(path.Base(filePath), path.Ext(filePath))
+	// Without templates for both kinds of unit, HostFiles does not fail
+	files, _ := HostFiles(&v1alpha1.ExporterConfigTemplate{Spec: v1alpha1.ExporterConfigTemplateSpec{
+		ExporterMetadata: v1alpha1.ExporterMeta{Name: name},
+	}})
+	for _, file := range []HostFile{files.ContainerUnit, files.ServiceUnit, files.Config} {
+		if file.Path == filePath {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// ServiceName returns the name of the exporter on its host: the name of its systemd unit and its files.
+func ServiceName(cfg *config.Config, exporterInstance *v1alpha1.ExporterInstance) (string, error) {
+	et, err := NewExporterInstanceTemplater(cfg, exporterInstance)
+	if err != nil {
+		return "", err
+	}
+	rendered, err := et.RenderTemplateConfig()
+	if err != nil {
+		return "", err
+	}
+	return rendered.Spec.ExporterMetadata.Name, nil
 }

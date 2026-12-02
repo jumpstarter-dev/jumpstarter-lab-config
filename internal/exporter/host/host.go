@@ -32,6 +32,7 @@ import (
 
 	api "github.com/jumpstarter-dev/jumpstarter-lab-config/api/v1alpha1"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/config"
+	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/flightctl"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/ssh"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/template"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/instance"
@@ -68,13 +69,18 @@ type ExporterHostSyncer struct {
 	// flightctlConfigPath is the flightctl client config to use; empty means where the flightctl CLI keeps it.
 	flightctlConfigPath string
 	bootcTimeout        time.Duration
-	instances           map[string]*instance.Instance
+	// bootcSettle is how long a bootc drain waits after disabling the exporters before it checks
+	// their leases.
+	bootcSettle time.Duration
+	instances   map[string]*instance.Instance
+	// prune removes the files of exporters that are no longer on a Flight Control host.
+	prune bool
 }
 
 func NewExporterHostSyncer(cfg *config.Config,
 	tapplier *templating.TemplateApplier,
 	serviceParametersMap map[string]template.ServiceParameters,
-	dryRun, debugConfigs bool,
+	dryRun, prune, debugConfigs bool,
 	exporterFilter *regexp.Regexp,
 	parallelism int,
 	flightctlConfigPath string,
@@ -85,12 +91,14 @@ func NewExporterHostSyncer(cfg *config.Config,
 		tapplier:             tapplier,
 		serviceParametersMap: serviceParametersMap,
 		dryRun:               dryRun,
+		prune:                prune,
 		debugConfigs:         debugConfigs,
 		exporterFilter:       exporterFilter,
 		parallelism:          parallelism,
 		flightctlConfigPath:  flightctlConfigPath,
 		instances:            instances,
 		bootcTimeout:         bootcTimeout,
+		bootcSettle:          bootcPollInterval,
 		// this provides 10 minutes of retries with a max delay of 120 seconds
 		retryConfig: RetryConfig{
 			MaxAttempts:       9,
@@ -544,8 +552,9 @@ func (e *ExporterHostSyncer) SyncExporterHosts(ctx context.Context) error {
 		filterOut := NewOutputBuffer(host.Name, len(exporterInstances))
 		filteredInstances := e.filterExporterInstances(host.Name, exporterInstances, filterOut)
 
-		// Skip the host if no viable exporter instances remain
-		if len(filteredInstances) == 0 {
+		// Skip the host if no viable exporter instances remain. Pruning still visits a Flight Control
+		// host: its device can carry the files of exporters removed from it.
+		if len(filteredInstances) == 0 && (!e.prune || host.Spec.Management.FlightCtl == nil) {
 			// Flush any filter messages (like "all dead" skips)
 			if filterOut.skipped || filterOut.buf.Len() > 0 {
 				printer.FlushBuffer(filterOut)
@@ -581,7 +590,9 @@ func (e *ExporterHostSyncer) SyncExporterHosts(ctx context.Context) error {
 
 	// Only a run that reaches a flightctl host reads the flightctl login. A login that cannot be read
 	// fails the flightctl hosts like any other flightctl error, and the SSH hosts still sync.
-	flightctlClient := sync.OnceValues(e.newFlightctlClient)
+	flightctlClient := sync.OnceValues(func() (*flightctl.Client, error) {
+		return flightctl.LoadClient(e.flightctlConfigPath)
+	})
 
 	// Process hosts in parallel
 	var resultsMu sync.Mutex

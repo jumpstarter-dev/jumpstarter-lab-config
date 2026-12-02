@@ -143,7 +143,7 @@ var applyCmd = &cobra.Command{
 			}
 		}
 
-		exporterHostSyncer := host.NewExporterHostSyncer(cfg, tapplier, serviceParametersMap, dryRun, debugConfigs,
+		exporterHostSyncer := host.NewExporterHostSyncer(cfg, tapplier, serviceParametersMap, dryRun, prune, debugConfigs,
 			exporterFilter, parallel, flightctlConfig, instances, bootcTimeout)
 
 		err = exporterHostSyncer.SyncExporterHosts(cmd.Context())

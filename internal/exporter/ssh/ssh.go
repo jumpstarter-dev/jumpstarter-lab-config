@@ -424,13 +424,52 @@ func sanitizeDiff(diff string) string {
 		{`(?i)(')(token|password|key|secret|api_key|auth_token|bearer_token|access_token|refresh_token|client_secret|private_key|passphrase|credential)('\s*[:=]\s*')([^']+)(')`, `${1}${2}${3}<TOKEN>${5}`},
 	}
 
-	result := diff
+	result := redactNested(diff)
 	for _, p := range patterns {
 		re := regexp.MustCompile(p.pattern)
 		result = re.ReplaceAllString(result, p.replacement)
 	}
 
 	return result
+}
+
+// sensitiveKey matches the line of a key whose value is sensitive, such as "token:" or "- api_key:".
+var sensitiveKey = regexp.MustCompile(`(?i)^\s*(?:-\s+)?["']?[\w.-]*(token|password|key|secret|passphrase|credential)["']?\s*:`)
+
+// redactNested hides the lines nested under a sensitive key, such as the lines of a YAML block
+// scalar after "token: |-", of a plain scalar folded over several lines or of a sequence. The
+// patterns of sanitizeDiff only see the line of the key.
+func redactNested(text string) string {
+	lines := strings.Split(text, "\n")
+	keyColumn := -1
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		indent := len(line) - len(trimmed)
+		key, item := sequenceItem(trimmed)
+		// YAML lets the items of a sequence start at the column of their key
+		if keyColumn >= 0 && (trimmed == "" || indent > keyColumn || (indent == keyColumn && item)) {
+			if trimmed != "" {
+				lines[i] = line[:indent] + "<TOKEN>"
+			}
+			continue
+		}
+		keyColumn = -1
+		if sensitiveKey.MatchString(line) {
+			// The key of "- token:" starts after its dash
+			keyColumn = len(line) - len(key)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// sequenceItem returns what follows the dash of a sequence item, or the trimmed line itself when it
+// is not one.
+func sequenceItem(trimmed string) (string, bool) {
+	rest, ok := strings.CutPrefix(trimmed, "-")
+	if !ok || (rest != "" && rest[0] != ' ' && rest[0] != '\t') {
+		return trimmed, false
+	}
+	return strings.TrimLeft(rest, " \t"), true
 }
 
 // ContentDiff returns the diff between two versions of a file, with sensitive values redacted.

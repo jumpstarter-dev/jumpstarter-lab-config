@@ -62,8 +62,21 @@ type Client struct {
 	organization string
 }
 
-// DefaultConfigPath is where "flightctl login" stores the client config.
-func DefaultConfigPath() (string, error) {
+// LoadClient builds a client from the flightctl client config at configPath, or from the one that
+// "flightctl login" wrote when configPath is empty.
+func LoadClient(configPath string) (*Client, error) {
+	if configPath == "" {
+		defaultPath, err := defaultConfigPath()
+		if err != nil {
+			return nil, err
+		}
+		configPath = defaultPath
+	}
+	return NewClientFromConfigFile(configPath)
+}
+
+// defaultConfigPath is where "flightctl login" stores the client config.
+func defaultConfigPath() (string, error) {
 	configDir, err := os.UserConfigDir()
 	if err != nil {
 		return "", fmt.Errorf("locating the flightctl client config: %w", err)
@@ -144,7 +157,8 @@ type DeviceMetadata struct {
 	// Owner is set when a fleet owns the device, for example "Fleet/lab".
 	Owner string `json:"owner"`
 	// ResourceVersion changes with every change to the device.
-	ResourceVersion string `json:"resourceVersion"`
+	ResourceVersion string            `json:"resourceVersion"`
+	Annotations     map[string]string `json:"annotations"`
 }
 
 // DeviceSpec is the part of a device's spec that we read.
@@ -179,15 +193,39 @@ type DeviceCondition struct {
 	LastTransitionTime time.Time `json:"lastTransitionTime"`
 }
 
-// UpdateFailedSince returns the message of an update that the agent reported as failed at or after
-// since. The agent does not retry such an update: it rolled the device back to what it ran before.
-func (d *Device) UpdateFailedSince(since time.Time) (string, bool) {
-	for _, condition := range d.Status.Conditions {
-		if condition.Type == "Updating" && condition.Reason == "Error" && !condition.LastTransitionTime.Before(since) {
-			return condition.Message, true
+// UpdatingCondition returns the condition in which the agent reports on the last update of the
+// device, nil when there is none.
+func (d *Device) UpdatingCondition() *DeviceCondition {
+	for i, condition := range d.Status.Conditions {
+		if condition.Type == "Updating" {
+			return &d.Status.Conditions[i]
 		}
 	}
-	return "", false
+	return nil
+}
+
+// UpdateFailure returns the message of an update that the agent gave up on: it does not retry such
+// an update, and rolled the device back to what it ran before. A report equal to earlier, the one the
+// device had before the update was submitted, is about an earlier update. The agent writes every
+// field of both, so no clock of ours takes part.
+func (d *Device) UpdateFailure(earlier *DeviceCondition) (string, bool) {
+	condition := d.UpdatingCondition()
+	if condition == nil || condition.Reason != "Error" || condition.sameReport(earlier) {
+		return "", false
+	}
+	return condition.Message, true
+}
+
+func (c *DeviceCondition) sameReport(other *DeviceCondition) bool {
+	return other != nil && c.Reason == other.Reason && c.Message == other.Message &&
+		c.LastTransitionTime.Equal(other.LastTransitionTime)
+}
+
+// RenderedVersion returns the version of the spec that flightctl rendered last. flightctl renders a
+// changed spec after accepting it, and reports the device up to date once its agent applied the
+// rendered version: until the version moves, the status of the device is about the spec before.
+func (d *Device) RenderedVersion() string {
+	return d.Metadata.Annotations["device-controller/renderedVersion"]
 }
 
 func (d *Device) OSImage() string {

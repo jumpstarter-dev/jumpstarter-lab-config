@@ -32,10 +32,16 @@ type File struct {
 	Path            string `json:"path"`
 	Content         string `json:"content"`
 	ContentEncoding string `json:"contentEncoding,omitempty"`
-	// Mode is the permission mode of the file. flightctl writes 0644 when it is not set.
-	Mode  int    `json:"mode,omitempty"`
+	// Mode is the permission mode of the file, nil when the spec sets none and flightctl writes 0644.
+	// A pointer keeps an explicit 0 apart from no mode.
+	Mode  *int   `json:"mode,omitempty"`
 	User  string `json:"user,omitempty"`
 	Group string `json:"group,omitempty"`
+}
+
+// Plain reports whether the content is plain text, which is how apply writes it.
+func (f File) Plain() bool {
+	return f.ContentEncoding == "" || f.ContentEncoding == "plain"
 }
 
 type inlineProvider struct {

@@ -384,6 +384,26 @@ func TestSanitizeDiff(t *testing.T) {
 			expected: "  host: example.com\n  token: <TOKEN>\n+ host: new-example.com\n+ token: <TOKEN>",
 		},
 		{
+			name:     "sanitize block scalar",
+			input:    "endpoint: grpc.lab\ntoken: |-\n  secret-line-1\n\n  secret-line-2\nexport:\n  power: x",
+			expected: "endpoint: grpc.lab\ntoken: <TOKEN>\n  <TOKEN>\n\n  <TOKEN>\nexport:\n  power: x",
+		},
+		{
+			name:     "sanitize folded plain scalar in a list",
+			input:    "drivers:\n  - api_key: first-half\n      second-half\n  - name: x",
+			expected: "drivers:\n  - api_key: <TOKEN>\n      <TOKEN>\n  - name: x",
+		},
+		{
+			name:     "sanitize sequence at the column of its key",
+			input:    "ssh_key:\n- first-secret\n-\n  second-secret\nname: x",
+			expected: "ssh_key:\n<TOKEN>\n<TOKEN>\n  <TOKEN>\nname: x",
+		},
+		{
+			name:     "keep the keys beside a sensitive key of a sequence item",
+			input:    "- token:\n    secret\n  name: x\n- name: y",
+			expected: "- token:\n    <TOKEN>\n  name: x\n- name: y",
+		},
+		{
 			name:     "case insensitive matching",
 			input:    "  TOKEN: abc123\n  Token: def456\n+ token: xyz789",
 			expected: "  TOKEN: <TOKEN>\n  Token: <TOKEN>\n+ token: <TOKEN>",

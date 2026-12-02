@@ -425,6 +425,12 @@ What differs from SSH:
   spec in which two providers write the same path.
 * The exporter container image is not compared with the registry. Pin a tag or digest in the
   template to roll out a new image.
+* `apply --prune` removes the files of exporters that are no longer in the host's inventory
+  from the device spec, so Flight Control stops them. Like the pruning of Exporter objects, an
+  exporter filter limits it to the exporters the filter matches. Without `--prune`, `apply`
+  names them and leaves them. Exporters that are dead, unmanaged or left out by an exporter filter
+  are still in the inventory and keep their files. `apply --prune` also visits a host none of
+  whose exporters it syncs, such as one whose last exporter was removed, but only to prune.
 * The Flight Control agent keeps writing the exporter config as it is in the device spec. An
   exporter that renews its token writes the new one to the same file and the agent overwrites it
   again, so run `apply` regularly to bring the current token back into the spec.
@@ -438,17 +444,23 @@ The exporter service image is configured separately in the exporter template.
 
 When the deployment pipeline runs `apply`, it disables new regular leases for
 every exporter in the sidekick's inventory, including exporters omitted by an
-exporter filter. Then it waits for assigned leases and exporter lease hooks to
-finish. It submits the image and any exporter file changes to Flight Control
-in the same patch. Flight Control reboots the device. Once it reports the
-requested booted digest and is online and up to date, `apply` restores each
-exporter's Git-configured lease eligibility.
+exporter filter. It gives a lease that the controller was assigning at that
+moment a few seconds to show up, then waits for assigned leases and exporter
+lease hooks to finish. It submits the image and any exporter file changes to
+Flight Control in the same patch. Flight Control reboots the device. Once it
+reports the requested booted digest, is online and has applied the patch,
+`apply` restores each exporter's Git-configured lease eligibility.
 
-`apply` does not drain a sidekick with an unmanaged exporter, or with an
-exporter that belongs to no Jumpstarter instance: it reports them and leaves
-the OS image alone, because the reboot would cut their leases. A sidekick is
-only rolled out when `apply` processes it, so a sidekick whose exporters are
-all filtered out, dead or unmanaged keeps its OS image.
+`apply` does not drain a sidekick with an unmanaged exporter, an exporter that
+belongs to no Jumpstarter instance, or an exporter that has no Exporter object
+yet, such as a new exporter that an exporter filter leaves out: it reports them
+and leaves the OS image alone. Files still reach such a sidekick when its OS
+image is current. A sidekick whose device still has files of exporters that are
+no longer in its inventory is not rolled out until an `apply --prune` that
+selects those exporters removes them, since they may still run there. A
+sidekick is only rolled out when `apply` syncs one of its exporters, so a
+sidekick whose exporters are all filtered out, dead or unmanaged keeps its OS
+image, even when `apply --prune` visits it.
 
 The pipeline's Jumpstarter credentials need permission to list leases in the
 exporter namespaces. The default rollout timeout is one hour per sidekick.
@@ -456,9 +468,9 @@ Override it with `--bootc-rollout-timeout`. If a run stops while a sidekick is
 draining or updating, rerun `apply` to resume where it stopped; exporters that
 were already restored are not drained again. When Flight Control rolls an
 update back, `apply` stops waiting, reports the agent's error and leaves the
-exporters drained. Point `spec.containerImage` at an image that boots and rerun
-`apply`: the drain moves to the new image. `--dry-run` previews the rollout
-without changing lease eligibility.
+exporters drained. Fix the cause, for example point `spec.containerImage` at an
+image that boots, and rerun `apply`: the drain moves to the new image.
+`--dry-run` previews the rollout without changing lease eligibility.
 
 Jumpstarter's `--allow-disabled` override can create leases during maintenance.
 Keep it out of use on the sidekick while the rollout is in progress. Manage the

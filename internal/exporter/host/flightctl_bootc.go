@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path"
 	"strings"
 	"time"
 
@@ -30,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/flightctl"
-	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/template"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/instance"
 )
 
@@ -60,7 +58,7 @@ type bootcExporter struct {
 // a lease: it drains every exporter on the host, submits the image, waits until the device runs it
 // and then gives the exporters the lease eligibility that Git configures back.
 func (e *ExporterHostSyncer) rolloutFlightctlBootc(ctx context.Context, client *flightctl.Client, w hostWork,
-	files []template.ExporterHostFiles, out *OutputBuffer) error {
+	files flightctlFiles, out *OutputBuffer) error {
 	image := w.host.Spec.ContainerImage
 	if w.host.BootcImageDigest() == "" {
 		return fmt.Errorf("flightctl bootc rollout requires spec.containerImage pinned to a sha256 digest")
@@ -84,12 +82,13 @@ func (e *ExporterHostSyncer) rolloutFlightctlBootc(ctx context.Context, client *
 	phase := bootcPhaseOf(device, image, exporters)
 	switch phase {
 	case bootcCurrent:
-		return updateFlightctlFiles(ctx, client, device, files, e.dryRun, out)
+		_, err := updateFlightctlFiles(ctx, client, device, files, e.dryRun, out)
+		return err
 	case bootcRestore:
 		// Files that changed since the image was submitted reach the device before the exporters
 		// take leases again.
-		since := time.Now()
-		if err := updateFlightctlFiles(ctx, client, device, files, e.dryRun, out); err != nil {
+		submitted, err := updateFlightctlFiles(ctx, client, device, files, e.dryRun, out)
+		if err != nil {
 			return err
 		}
 		out.MarkChanged()
@@ -97,10 +96,11 @@ func (e *ExporterHostSyncer) rolloutFlightctlBootc(ctx context.Context, client *
 			out.Printf("        Would restore the lease eligibility of the exporters drained for %s\n", image)
 			return nil
 		}
-		return finishFlightctlBootc(ctx, client, device.Metadata.Name, image, exporters, since, out)
+		return finishFlightctlBootc(ctx, client, device.Metadata.Name, image, exporters,
+			submissionTo(device, submitted), out)
 	case bootcDrain:
 		if len(undrainable) > 0 {
-			return fmt.Errorf("not rolling out %s: %s; apply cannot drain them, and the reboot would cut their leases",
+			return fmt.Errorf("not rolling out %s: %s, so apply cannot drain every exporter on the host",
 				image, strings.Join(undrainable, ", "))
 		}
 		return e.drainFlightctlBootc(ctx, client, w, device, files, exporters, out)
@@ -130,9 +130,9 @@ func bootcPhaseOf(device *flightctl.Device, image string, exporters []bootcExpor
 // drainFlightctlBootc drains the exporters, submits the image together with the files once no
 // lease or lease hook is active, and finishes the rollout.
 func (e *ExporterHostSyncer) drainFlightctlBootc(ctx context.Context, client *flightctl.Client, w hostWork,
-	device *flightctl.Device, files []template.ExporterHostFiles, exporters []bootcExporter, out *OutputBuffer) error {
+	device *flightctl.Device, files flightctlFiles, exporters []bootcExporter, out *OutputBuffer) error {
 	image := w.host.Spec.ContainerImage
-	config, err := bootcDeviceConfig(device, files, exporters, out)
+	config, err := bootcDeviceConfig(device, files, out)
 	if err != nil {
 		return err
 	}
@@ -149,6 +149,13 @@ func (e *ExporterHostSyncer) drainFlightctlBootc(ctx context.Context, client *fl
 			return err
 		}
 		groups[exporter.controller] = append(groups[exporter.controller], exporter.desired.Name)
+	}
+	// The controller assigns a lease from a cached read of the exporters, so an assignment that it
+	// started before the hold can still land after it. Give such an assignment time to land.
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for exporter leases and hooks; drained exporters stay disabled: %w", ctx.Err())
+	case <-time.After(e.bootcSettle):
 	}
 
 	idle := func(ctx context.Context) (bool, error) {
@@ -177,7 +184,7 @@ func (e *ExporterHostSyncer) drainFlightctlBootc(ctx context.Context, client *fl
 		return err
 	}
 	if latest.Metadata.ResourceVersion != device.Metadata.ResourceVersion {
-		config, err = bootcDeviceConfig(latest, files, exporters, nil)
+		config, err = bootcDeviceConfig(latest, files, nil)
 		if err != nil {
 			return err
 		}
@@ -190,23 +197,40 @@ func (e *ExporterHostSyncer) drainFlightctlBootc(ctx context.Context, client *fl
 		return fmt.Errorf("a lease appeared after draining %s; retry apply", w.hostName)
 	}
 
-	// Without a new patch, an update that the agent gave up on before this run stays failed.
-	var since time.Time
-	if latest.OSImage() != image || config != nil {
+	submitted := latest.OSImage() != image || config != nil
+	if submitted {
 		fmt.Printf("    %s: submitting %s to Flight Control\n", w.hostName, image)
-		since = time.Now()
 		if err := client.UpdateDevice(ctx, latest, config, image); err != nil {
 			return err
 		}
 	}
-	return finishFlightctlBootc(ctx, client, latest.Metadata.Name, image, exporters, since, out)
+	return finishFlightctlBootc(ctx, client, latest.Metadata.Name, image, exporters,
+		submissionTo(latest, submitted), out)
+}
+
+// bootcSubmission is what a device reported before this run submitted a change to it.
+type bootcSubmission struct {
+	// renderedVersion is the version of the spec that flightctl rendered before the change.
+	renderedVersion string
+	// report is the update report before the change: the agent replaces it once it reports on the change.
+	report *flightctl.DeviceCondition
+}
+
+// submissionTo records the device before this run submitted a change to it, and is nil when the run
+// submitted nothing. Without a change, the agent does not try again, and the report that the device
+// has is the outcome.
+func submissionTo(device *flightctl.Device, submitted bool) *bootcSubmission {
+	if !submitted {
+		return nil
+	}
+	return &bootcSubmission{renderedVersion: device.RenderedVersion(), report: device.UpdatingCondition()}
 }
 
 // finishFlightctlBootc waits until the device runs image and then gives the exporters drained for
 // it the lease eligibility that Git configures back.
 func finishFlightctlBootc(ctx context.Context, client *flightctl.Client, name, image string,
-	exporters []bootcExporter, since time.Time, out *OutputBuffer) error {
-	if err := waitForBootc(ctx, client, name, image, since); err != nil {
+	exporters []bootcExporter, submission *bootcSubmission, out *OutputBuffer) error {
+	if err := waitForBootc(ctx, client, name, image, submission); err != nil {
 		return fmt.Errorf("waiting for Flight Control bootc rollout; drained exporters stay disabled: %w", err)
 	}
 	for _, exporter := range exporters {
@@ -221,6 +245,10 @@ func finishFlightctlBootc(ctx context.Context, client *flightctl.Client, name, i
 // bootcExporters reads the drain state of every exporter on the host, including the ones that this
 // run does not sync. It also says which exporters cannot be drained, and why.
 func (e *ExporterHostSyncer) bootcExporters(ctx context.Context, w hostWork) ([]bootcExporter, []string, error) {
+	syncing := make(map[string]bool, len(w.instances))
+	for _, exporter := range w.instances {
+		syncing[exporter.Name] = true
+	}
 	exporters := make([]bootcExporter, 0, len(w.allInstances))
 	var undrainable []string
 	for _, exporter := range w.allInstances {
@@ -240,8 +268,16 @@ func (e *ExporterHostSyncer) bootcExporters(ctx context.Context, w hostWork) ([]
 			return nil, nil, err
 		}
 		drainedFor, err := controller.BootcDrainTarget(ctx, exporter.Name)
-		// A dry run does not create the Exporter objects of new exporters
-		if err != nil && (!e.dryRun || !apierrors.IsNotFound(err)) {
+		if apierrors.IsNotFound(err) {
+			// This run creates the Exporter objects of the exporters it syncs, and a dry run only says
+			// it would: such an exporter is not drained yet. Other exporters have nothing to drain.
+			if !e.dryRun || !syncing[exporter.Name] {
+				undrainable = append(undrainable, exporter.Name+" has no Exporter object")
+				continue
+			}
+			err = nil
+		}
+		if err != nil {
 			return nil, nil, err
 		}
 		exporters = append(exporters, bootcExporter{controller: controller, desired: desired, drainedFor: drainedFor})
@@ -249,28 +285,22 @@ func (e *ExporterHostSyncer) bootcExporters(ctx context.Context, w hostWork) ([]
 	return exporters, undrainable, nil
 }
 
-func bootcDeviceConfig(device *flightctl.Device, files []template.ExporterHostFiles,
-	exporters []bootcExporter, out *OutputBuffer) ([]json.RawMessage, error) {
+// bootcDeviceConfig returns the config providers that the device needs, nil when it has them. The
+// exporters of files that are not in the inventory may still run on the device and cannot be
+// drained, so their files have to go first.
+func bootcDeviceConfig(device *flightctl.Device, files flightctlFiles, out *OutputBuffer) ([]json.RawMessage, error) {
 	current, others, err := flightctl.SplitConfig(device.Config())
 	if err != nil {
 		return nil, err
 	}
-	known := make(map[string]bool, len(exporters))
-	for _, exporter := range exporters {
-		known[exporter.desired.Name] = true
+	desired, retired := files.desired(current)
+	if len(retired.kept) > 0 {
+		return nil, fmt.Errorf("flightctl device %s has files of exporters that are not in the host inventory: %s; "+
+			"an apply --prune that selects them has to remove them first",
+			device.Metadata.Name, strings.Join(retired.kept, ", "))
 	}
-	for _, file := range current {
-		if path.Dir(file.Path) != "/etc/jumpstarter/exporters" || path.Ext(file.Path) != ".yaml" {
-			continue
-		}
-		if !known[strings.TrimSuffix(path.Base(file.Path), ".yaml")] {
-			return nil, fmt.Errorf("flightctl device %s has exporter config %s absent from the host inventory",
-				device.Metadata.Name, file.Path)
-		}
-	}
-
-	desired := mergeExporterFiles(current, files)
 	if out != nil {
+		retired.report(out)
 		printFileChanges(current, desired, out)
 	}
 	if cmp.Equal(current, desired) {
@@ -285,9 +315,15 @@ func deviceBootedImage(device *flightctl.Device, image string) bool {
 	return device.OSImage() == image && device.Status.OS.ImageDigest == digest
 }
 
-// waitForBootc waits until the device booted image and is online and up to date. It fails when the
-// agent reports, at or after since, that it gave up on an update and rolled the device back.
-func waitForBootc(ctx context.Context, client *flightctl.Client, name, image string, since time.Time) error {
+// waitForBootc waits until the device booted image and is online and up to date with the submission.
+// It fails when the agent reports that it gave up on an update and rolled the device back, unless
+// that report predates the submission.
+func waitForBootc(ctx context.Context, client *flightctl.Client, name, image string,
+	submission *bootcSubmission) error {
+	var earlier *flightctl.DeviceCondition
+	if submission != nil {
+		earlier = submission.report
+	}
 	return wait.PollUntilContextCancel(ctx, bootcPollInterval, true, func(ctx context.Context) (bool, error) {
 		device, err := client.GetDevice(ctx, name)
 		if err != nil {
@@ -299,13 +335,16 @@ func waitForBootc(ctx context.Context, client *flightctl.Client, name, image str
 		if device.OSImage() != image {
 			return false, fmt.Errorf("flightctl device %s changed its desired OS image to %q", name, device.OSImage())
 		}
+		if submission != nil && device.RenderedVersion() == submission.renderedVersion {
+			return false, nil
+		}
 		if deviceBootedImage(device, image) && device.Status.Summary.Status == "Online" &&
 			device.Status.Updated.Status == "UpToDate" {
 			return true, nil
 		}
-		if message, failed := device.UpdateFailedSince(since); failed {
+		if message, failed := device.UpdateFailure(earlier); failed {
 			return false, fmt.Errorf("flightctl device %s rolled back the update to %s: %s; "+
-				"point spec.containerImage at an image that boots to roll forward", name, image, message)
+				"fix the cause, such as an image that does not boot, and rerun apply", name, image, message)
 		}
 		return false, nil
 	})

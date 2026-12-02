@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 )
 
 func TestMergeFilesKeepsFilesOfOtherExporters(t *testing.T) {
@@ -31,7 +32,7 @@ func TestSplitAndJoinConfigLeaveOtherProvidersUntouched(t *testing.T) {
 
 	files, others, err := SplitConfig([]json.RawMessage{ours, other})
 	require.NoError(t, err)
-	assert.Equal(t, []File{{Path: "/old", Content: "old", Mode: 0o600}}, files)
+	assert.Equal(t, []File{{Path: "/old", Content: "old", Mode: ptr.To(0o600)}}, files)
 	assert.Equal(t, []json.RawMessage{other}, others)
 
 	config, err := JoinConfig(others, []File{{Path: "/new", Content: "new"}})
@@ -48,4 +49,18 @@ func TestSplitConfigWithoutOurProvider(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, files)
 	assert.Equal(t, []json.RawMessage{other}, others)
+}
+
+func TestSplitAndJoinConfigKeepAnExplicitZeroMode(t *testing.T) {
+	ours := json.RawMessage(`{"name":"jumpstarter-exporters","inline":[
+		{"path":"/locked","content":"x","mode":0},{"path":"/default","content":"y"}]}`)
+
+	files, others, err := SplitConfig([]json.RawMessage{ours})
+	require.NoError(t, err)
+	config, err := JoinConfig(others, MergeFiles(files, []File{{Path: "/new", Content: "z"}}, nil))
+	require.NoError(t, err)
+
+	assert.JSONEq(t, `{"name":"jumpstarter-exporters","inline":[
+		{"path":"/default","content":"y"},{"path":"/locked","content":"x","mode":0},{"path":"/new","content":"z"}]}`,
+		string(config[0]))
 }
