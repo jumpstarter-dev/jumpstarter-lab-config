@@ -88,13 +88,19 @@ func NewInstance(instance *v1alphaConfig.JumpstarterInstance, kubeconfigStr stri
 		return nil, fmt.Errorf("failed to create client: %w", err)
 	}
 
+	return NewInstanceWithClient(instance, c, dryRun, prune, printCredentials), nil
+}
+
+// NewInstanceWithClient creates an Instance that reaches the Jumpstarter controller through c.
+func NewInstanceWithClient(instance *v1alphaConfig.JumpstarterInstance, c client.Client,
+	dryRun, prune, printCredentials bool) *Instance {
 	return &Instance{
 		client:           c,
 		config:           instance,
 		dryRun:           dryRun,
 		prune:            prune,
 		printCredentials: printCredentials,
-	}, nil
+	}
 }
 
 // GetClient returns the underlying Kubernetes client

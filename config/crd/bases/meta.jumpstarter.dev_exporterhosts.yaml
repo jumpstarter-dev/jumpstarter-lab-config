@@ -46,8 +46,8 @@ spec:
                   type: string
                 type: array
               containerImage:
-                description: ContainerImage is the container image to be used for
-                  the exporter.
+                description: ContainerImage is the bootc OS image for the exporter
+                  host.
                 type: string
               locationRef:
                 description: LocationRef references the physical location of the exporter
@@ -67,7 +67,29 @@ spec:
                 description: Management options for the exporter host, could be SSH
                   access, flightctl device ids, etc..
                 properties:
+                  flightctl:
+                    description: FlightCtl makes Flight Control deliver the exporter
+                      files to this host, instead of SSH.
+                    properties:
+                      deviceSelector:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          DeviceSelector holds labels of the host's device. It must match exactly one device.
+                          Device names are key fingerprints that change when a host is reinstalled, so select the
+                          device by a label, such as the alias label that the agent sets to the hostname.
+                        minProperties: 1
+                        type: object
+                      manageBootc:
+                        description: ManageBootc rolls out the host OS image after
+                          draining its exporters.
+                        type: boolean
+                    required:
+                    - deviceSelector
+                    type: object
                   ssh:
+                    description: SSH holds the credentials that apply uses to manage
+                      this host over SSH.
                     properties:
                       host:
                         description: Host is the hostname or IP address for SSH access.

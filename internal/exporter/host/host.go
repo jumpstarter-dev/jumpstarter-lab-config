@@ -18,9 +18,11 @@ package host
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,8 +32,10 @@ import (
 
 	api "github.com/jumpstarter-dev/jumpstarter-lab-config/api/v1alpha1"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/config"
+	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/flightctl"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/ssh"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/template"
+	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/instance"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/templating"
 )
 
@@ -62,22 +66,39 @@ type ExporterHostSyncer struct {
 	exporterFilter       *regexp.Regexp
 	retryConfig          RetryConfig
 	parallelism          int
+	// flightctlConfigPath is the flightctl client config to use; empty means where the flightctl CLI keeps it.
+	flightctlConfigPath string
+	bootcTimeout        time.Duration
+	// bootcSettle is how long a bootc drain waits after disabling the exporters before it checks
+	// their leases.
+	bootcSettle time.Duration
+	instances   map[string]*instance.Instance
+	// prune removes the files of exporters that are no longer on a Flight Control host.
+	prune bool
 }
 
 func NewExporterHostSyncer(cfg *config.Config,
 	tapplier *templating.TemplateApplier,
 	serviceParametersMap map[string]template.ServiceParameters,
-	dryRun, debugConfigs bool,
+	dryRun, prune, debugConfigs bool,
 	exporterFilter *regexp.Regexp,
-	parallelism int) *ExporterHostSyncer {
+	parallelism int,
+	flightctlConfigPath string,
+	instances map[string]*instance.Instance,
+	bootcTimeout time.Duration) *ExporterHostSyncer {
 	return &ExporterHostSyncer{
 		cfg:                  cfg,
 		tapplier:             tapplier,
 		serviceParametersMap: serviceParametersMap,
 		dryRun:               dryRun,
+		prune:                prune,
 		debugConfigs:         debugConfigs,
 		exporterFilter:       exporterFilter,
 		parallelism:          parallelism,
+		flightctlConfigPath:  flightctlConfigPath,
+		instances:            instances,
+		bootcTimeout:         bootcTimeout,
+		bootcSettle:          bootcPollInterval,
 		// this provides 10 minutes of retries with a max delay of 120 seconds
 		retryConfig: RetryConfig{
 			MaxAttempts:       9,
@@ -89,12 +110,12 @@ func NewExporterHostSyncer(cfg *config.Config,
 }
 
 // isExporterInstanceDead checks if an exporter instance is marked as dead via annotation
-func isExporterInstanceDead(instance *api.ExporterInstance) (bool, string) {
-	return instance.IsDead()
+func isExporterInstanceDead(exporter *api.ExporterInstance) (bool, string) {
+	return exporter.IsDead()
 }
 
-func isExporterInstanceUnmanaged(instance *api.ExporterInstance) (bool, string) {
-	return instance.IsUnmanaged()
+func isExporterInstanceUnmanaged(exporter *api.ExporterInstance) (bool, string) {
+	return exporter.IsUnmanaged()
 }
 
 func deadReason(annotation string) string {
@@ -170,6 +191,15 @@ func (e *ExporterHostSyncer) filterExporterInstances(hostName string, exporterIn
 
 // processExporterInstance processes a single exporter instance
 func (e *ExporterHostSyncer) processExporterInstance(exporterInstance *api.ExporterInstance, hostSsh ssh.HostManager, out *OutputBuffer) error {
+	tcfg, err := e.renderExporterInstance(exporterInstance, out)
+	if err != nil {
+		return err
+	}
+	return hostSsh.Apply(tcfg, e.dryRun)
+}
+
+// renderExporterInstance renders the templates of a single exporter instance
+func (e *ExporterHostSyncer) renderExporterInstance(exporterInstance *api.ExporterInstance, out *OutputBuffer) (*api.ExporterConfigTemplate, error) {
 	// filterExporterInstances only passes active (non-dead, managed) instances here.
 
 	out.Printf("    📟 Exporter instance: %s\n", exporterInstance.Name)
@@ -177,24 +207,24 @@ func (e *ExporterHostSyncer) processExporterInstance(exporterInstance *api.Expor
 
 	et, err := template.NewExporterInstanceTemplater(e.cfg, exporterInstance)
 	if err != nil {
-		return fmt.Errorf("error creating ExporterInstanceTemplater for %s : %w", errName, err)
+		return nil, fmt.Errorf("error creating ExporterInstanceTemplater for %s : %w", errName, err)
 	}
 
 	spRef := exporterInstance.Spec.JumpstarterInstanceRef.Name + ":" + exporterInstance.Name
 	serviceParameters, ok := e.serviceParametersMap[spRef]
 	if !ok {
-		return fmt.Errorf("service parameters not found for %s", spRef)
+		return nil, fmt.Errorf("service parameters not found for %s", spRef)
 	}
 	et.SetServiceParameters(serviceParameters)
 
 	_, err = et.RenderTemplateLabels()
 	if err != nil {
-		return fmt.Errorf("error creating ExporterInstanceTemplater for %s : %w", errName, err)
+		return nil, fmt.Errorf("error creating ExporterInstanceTemplater for %s : %w", errName, err)
 	}
 
 	tcfg, err := et.RenderTemplateConfig()
 	if err != nil {
-		return fmt.Errorf("error rendering template config for %s : %w", errName, err)
+		return nil, fmt.Errorf("error rendering template config for %s : %w", errName, err)
 	}
 
 	if e.debugConfigs {
@@ -211,7 +241,7 @@ func (e *ExporterHostSyncer) processExporterInstance(exporterInstance *api.Expor
 		out.Printf("%s\n", strings.Repeat("─", 60))
 	}
 
-	return hostSsh.Apply(tcfg, e.dryRun)
+	return tcfg, nil
 }
 
 // calculateBackoffDelay calculates the delay for exponential backoff
@@ -317,9 +347,19 @@ type hostWork struct {
 	host             *api.ExporterHost
 	hostName         string
 	instances        []*api.ExporterInstance
+	allInstances     []*api.ExporterInstance
 	totalInstances   int
 	skippedInstances []string
 	skippedOutput    string
+}
+
+// newOutput starts the output of a host under label, with the messages about its skipped instances.
+func (w hostWork) newOutput(label string) *OutputBuffer {
+	out := NewOutputBuffer(label, w.totalInstances)
+	out.SetSkippedInstances(w.skippedInstances)
+	out.Printf("\n💻  Exporter host: %s\n", label)
+	out.Printf("%s", w.skippedOutput)
+	return out
 }
 
 // processGlobalRetryQueue processes the global retry queue with exponential backoff
@@ -497,14 +537,14 @@ func (e *ExporterHostSyncer) processRetryGroup(items []RetryItem, out *OutputBuf
 	return localRetries, succeeded
 }
 
-// SyncExporterHosts synchronizes exporter hosts via SSH, processing hosts in parallel.
-func (e *ExporterHostSyncer) SyncExporterHosts() error {
-	fmt.Print("\n🔄 Syncing exporter hosts via SSH ===========================\n")
+// SyncExporterHosts synchronizes exporter hosts via SSH or flightctl, processing hosts in parallel.
+func (e *ExporterHostSyncer) SyncExporterHosts(ctx context.Context) error {
+	fmt.Print("\n🔄 Syncing exporter hosts ===========================\n")
 
 	printer := NewSyncPrinter()
 
 	// Pre-filter and template all hosts (fast, no SSH involved)
-	work := make([]hostWork, 0, len(e.cfg.Loaded.ExporterHosts))
+	var sshWork, flightctlWork []hostWork
 	for _, host := range e.cfg.Loaded.ExporterHosts {
 		exporterInstances := e.cfg.Loaded.GetExporterInstancesByExporterHost(host.Name)
 
@@ -512,8 +552,9 @@ func (e *ExporterHostSyncer) SyncExporterHosts() error {
 		filterOut := NewOutputBuffer(host.Name, len(exporterInstances))
 		filteredInstances := e.filterExporterInstances(host.Name, exporterInstances, filterOut)
 
-		// Skip the host if no viable exporter instances remain
-		if len(filteredInstances) == 0 {
+		// Skip the host if no viable exporter instances remain. Pruning still visits a Flight Control
+		// host: its device can carry the files of exporters removed from it.
+		if len(filteredInstances) == 0 && (!e.prune || host.Spec.Management.FlightCtl == nil) {
 			// Flush any filter messages (like "all dead" skips)
 			if filterOut.skipped || filterOut.buf.Len() > 0 {
 				printer.FlushBuffer(filterOut)
@@ -526,54 +567,79 @@ func (e *ExporterHostSyncer) SyncExporterHosts() error {
 		if err := e.tapplier.Apply(hostCopy); err != nil {
 			return fmt.Errorf("error applying template for %s: %w", host.Name, err)
 		}
-		// if there are no addresses, skip the host
-		if len(hostCopy.Spec.Addresses) == 0 {
-			fmt.Printf("    ❌ Skipping %s - no addresses\n", host.Name)
-			continue
-		}
 
-		work = append(work, hostWork{
+		w := hostWork{
 			host:             hostCopy,
 			hostName:         host.Name,
 			instances:        filteredInstances,
+			allInstances:     exporterInstances,
 			totalInstances:   filterOut.instanceCount,
 			skippedInstances: filterOut.skippedInstances,
 			skippedOutput:    filterOut.buf.String(),
-		})
+		}
+		// Lint rejects a host with both management.ssh and management.flightctl
+		switch {
+		case hostCopy.Spec.Management.FlightCtl != nil:
+			flightctlWork = append(flightctlWork, w)
+		case len(hostCopy.Spec.Addresses) == 0:
+			fmt.Printf("    ❌ Skipping %s - no addresses\n", host.Name)
+		default:
+			sshWork = append(sshWork, w)
+		}
 	}
 
+	// Only a run that reaches a flightctl host reads the flightctl login. A login that cannot be read
+	// fails the flightctl hosts like any other flightctl error, and the SSH hosts still sync.
+	flightctlClient := sync.OnceValues(func() (*flightctl.Client, error) {
+		return flightctl.LoadClient(e.flightctlConfigPath)
+	})
+
 	// Process hosts in parallel
-	var retryMu sync.Mutex
+	var resultsMu sync.Mutex
 	retryQueue := make([]RetryItem, 0)
+	var flightctlErrs []error
 
 	g, _ := errgroup.WithContext(context.Background())
 	if e.parallelism > 0 {
 		g.SetLimit(e.parallelism)
 	}
 
-	for _, w := range work {
+	for _, w := range sshWork {
 		g.Go(func() error {
-			out := NewOutputBuffer(w.host.Spec.Addresses[0], w.totalInstances)
-			out.SetSkippedInstances(w.skippedInstances)
-			out.Printf("\n💻  Exporter host: %s\n", w.host.Spec.Addresses[0])
-			if w.skippedOutput != "" {
-				out.Printf("%s", w.skippedOutput)
-			}
-
+			out := w.newOutput(w.host.Spec.Addresses[0])
 			e.processExporterInstancesAndBootc(w.instances, w.hostName, w.host, out)
 			out.Done()
 
 			// Collect retry items under lock
-			retryMu.Lock()
+			resultsMu.Lock()
 			retryQueue = append(retryQueue, out.retryItems...)
-			retryMu.Unlock()
+			resultsMu.Unlock()
 
 			// Atomically flush output for this host
 			printer.FlushBuffer(out)
 			return nil
 		})
 	}
+	// Retry a failed Flight Control rollout by rerunning apply.
+	for _, w := range flightctlWork {
+		g.Go(func() error {
+			out := w.newOutput(w.hostName + " (flightctl)")
+			if err := e.syncFlightctlHost(ctx, flightctlClient, w, out); err != nil {
+				out.Printf("    ❌ Failed to sync via flightctl: %v\n", err)
+				out.MarkError()
+				resultsMu.Lock()
+				flightctlErrs = append(flightctlErrs, fmt.Errorf("flightctl host %s: %w", w.hostName, err))
+				resultsMu.Unlock()
+			}
+			out.Done()
+			printer.FlushBuffer(out)
+			return nil
+		})
+	}
 	_ = g.Wait()
+
+	slices.SortFunc(flightctlErrs, func(a, b error) int { return strings.Compare(a.Error(), b.Error()) })
+	flightctlErr := errors.Join(flightctlErrs...)
 
 	// Second pass: retry all failed instances globally
 	if len(retryQueue) > 0 {
@@ -582,12 +648,12 @@ func (e *ExporterHostSyncer) SyncExporterHosts() error {
 		retrySucceeded, err := e.processGlobalRetryQueue(retryQueue, printer)
 		printer.AddRetryStats(retryTotal, retrySucceeded)
 		if err != nil {
-			return fmt.Errorf("error syncing exporter hosts: %w", err)
+			return errors.Join(fmt.Errorf("error syncing exporter hosts: %w", err), flightctlErr)
 		}
 	}
 
 	// Print final summary
 	printer.PrintSummary()
 
-	return nil
+	return flightctlErr
 }

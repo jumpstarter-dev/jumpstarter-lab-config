@@ -15,6 +15,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/api/v1alpha1"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/container"
+	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/template"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
@@ -63,6 +64,9 @@ type SSHHostManager struct {
 }
 
 func NewSSHHostManager(exporterHost *v1alpha1.ExporterHost) (*SSHHostManager, error) {
+	if exporterHost.Spec.Management.SSH == nil {
+		return nil, fmt.Errorf("ExporterHost %q has no management.ssh", exporterHost.Name)
+	}
 
 	sshHm := &SSHHostManager{
 		ExporterHost: exporterHost,
@@ -185,9 +189,9 @@ func (m *SSHHostManager) Diff() (string, error) {
 }
 
 func (m *SSHHostManager) Apply(exporterConfig *v1alpha1.ExporterConfigTemplate, dryRun bool) error {
-	// Validate mutual exclusivity: both templates cannot be specified simultaneously
-	if exporterConfig.Spec.SystemdContainerTemplate != "" && exporterConfig.Spec.SystemdServiceTemplate != "" {
-		return fmt.Errorf("both SystemdContainerTemplate and SystemdServiceTemplate specified - only one should be used")
+	files, err := template.HostFiles(exporterConfig)
+	if err != nil {
+		return err
 	}
 
 	// Helper function to restart service, gracefully wating on lease exit
@@ -204,22 +208,19 @@ func (m *SSHHostManager) Apply(exporterConfig *v1alpha1.ExporterConfigTemplate, 
 		}
 	}
 
-	svcName := exporterConfig.Spec.ExporterMetadata.Name
-	containerSystemdFile := "/etc/containers/systemd/" + svcName + ".container"
-	serviceSystemdFile := "/etc/systemd/system/" + svcName + ".service"
-	exporterConfigFile := "/etc/jumpstarter/exporters/" + svcName + ".yaml"
+	svcName := files.ExporterName
 
-	changedContainer, err := m.reconcileFile(containerSystemdFile, exporterConfig.Spec.SystemdContainerTemplate, dryRun)
+	changedContainer, err := m.reconcileFile(files.ContainerUnit.Path, files.ContainerUnit.Content, dryRun)
 	if err != nil {
 		return fmt.Errorf("failed to reconcile container systemd file: %w", err)
 	}
 
-	changedService, err := m.reconcileFile(serviceSystemdFile, exporterConfig.Spec.SystemdServiceTemplate, dryRun)
+	changedService, err := m.reconcileFile(files.ServiceUnit.Path, files.ServiceUnit.Content, dryRun)
 	if err != nil {
 		return fmt.Errorf("failed to reconcile service systemd file: %w", err)
 	}
 
-	changedExporterConfig, err := m.reconcileFile(exporterConfigFile, exporterConfig.Spec.ConfigTemplate, dryRun)
+	changedExporterConfig, err := m.reconcileFile(files.Config.Path, files.Config.Content, dryRun)
 	if err != nil {
 		return fmt.Errorf("failed to reconcile exporter config file: %w", err)
 	}
@@ -423,13 +424,59 @@ func sanitizeDiff(diff string) string {
 		{`(?i)(')(token|password|key|secret|api_key|auth_token|bearer_token|access_token|refresh_token|client_secret|private_key|passphrase|credential)('\s*[:=]\s*')([^']+)(')`, `${1}${2}${3}<TOKEN>${5}`},
 	}
 
-	result := diff
+	result := redactNested(diff)
 	for _, p := range patterns {
 		re := regexp.MustCompile(p.pattern)
 		result = re.ReplaceAllString(result, p.replacement)
 	}
 
 	return result
+}
+
+// sensitiveKey matches the line of a key whose value is sensitive, such as "token:" or "- api_key:".
+var sensitiveKey = regexp.MustCompile(`(?i)^\s*(?:-\s+)?["']?[\w.-]*(token|password|key|secret|passphrase|credential)["']?\s*:`)
+
+// redactNested hides the lines nested under a sensitive key, such as the lines of a YAML block
+// scalar after "token: |-", of a plain scalar folded over several lines or of a sequence. The
+// patterns of sanitizeDiff only see the line of the key.
+func redactNested(text string) string {
+	lines := strings.Split(text, "\n")
+	keyColumn := -1
+	for i, line := range lines {
+		trimmed := strings.TrimLeft(line, " \t")
+		indent := len(line) - len(trimmed)
+		key, item := sequenceItem(trimmed)
+		// YAML lets the items of a sequence start at the column of their key
+		if keyColumn >= 0 && (trimmed == "" || indent > keyColumn || (indent == keyColumn && item)) {
+			if trimmed != "" {
+				lines[i] = line[:indent] + "<TOKEN>"
+			}
+			continue
+		}
+		keyColumn = -1
+		if sensitiveKey.MatchString(line) {
+			// The key of "- token:" starts after its dash
+			keyColumn = len(line) - len(key)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// sequenceItem returns what follows the dash of a sequence item, or the trimmed line itself when it
+// is not one.
+func sequenceItem(trimmed string) (string, bool) {
+	rest, ok := strings.CutPrefix(trimmed, "-")
+	if !ok || (rest != "" && rest[0] != ' ' && rest[0] != '\t') {
+		return trimmed, false
+	}
+	return strings.TrimLeft(rest, " \t"), true
+}
+
+// ContentDiff returns the diff between two versions of a file, with sensitive values redacted.
+// It redacts before diffing: cmp.Diff can split a long line into pieces that the patterns no
+// longer match. The diff is empty when only redacted values differ.
+func ContentDiff(existing, desired string) string {
+	return cmp.Diff(sanitizeDiff(existing), sanitizeDiff(desired))
 }
 
 func (m *SSHHostManager) reconcileFile(path string, content string, dryRun bool) (bool, error) {
@@ -504,11 +551,9 @@ func (m *SSHHostManager) reconcileFile(path string, content string, dryRun bool)
 	}
 
 	// Content doesn't match, show diff and update the file
-	diff := cmp.Diff(string(existingContent), content)
-	if diff != "" {
-		sanitizedDiff := sanitizeDiff(diff)
-		_, _ = fmt.Fprintf(m.writer, "            📄 Changes for file: %s\n", path)
-		_, _ = fmt.Fprintf(m.writer, "            Diff (-existing +new):\n%s\n", sanitizedDiff)
+	_, _ = fmt.Fprintf(m.writer, "            📄 Changes for file: %s\n", path)
+	if diff := ContentDiff(string(existingContent), content); diff != "" {
+		_, _ = fmt.Fprintf(m.writer, "            Diff (-existing +new):\n%s\n", diff)
 	}
 
 	if dryRun {

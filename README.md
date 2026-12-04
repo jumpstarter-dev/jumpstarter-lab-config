@@ -381,6 +381,101 @@ Applying changes:
 ⚠️ Exporter host 'ti-jacinto-j78s4xevm-44-sidekick' will update as soon as existing leases end.
 ```
 
+### Managing exporter hosts through Flight Control
+
+An exporter host can be managed through [Flight Control](https://github.com/flightctl/flightctl)
+instead of SSH. Select its device by label in the `ExporterHost`:
+
+```yaml
+apiVersion: meta.jumpstarter.dev/v1alpha1
+kind: ExporterHost
+metadata:
+  name: ti-jacinto-j784s4xevm-01-sidekick-01
+spec:
+  management:
+    flightctl:
+      deviceSelector:
+        alias: "$( name )"
+```
+
+The selector must match exactly one device. Flight Control names a device after a hash of its
+agent's key, which changes when the host is reinstalled, so the device is selected by label.
+Since Flight Control 1.2 the agent labels a device `alias=<hostname>` when it enrolls, so the
+example works when the hostname of the host is its `ExporterHost` name. Other labels can come from
+`default-labels` in the agent config, or from `flightctl approve -l key=value er/<name>`. A host
+managed through Flight Control has no `management.ssh`: lint rejects a host that sets both.
+
+When a run processes such a host, `apply` talks to the Flight Control API with the client config
+written by `flightctl login`
+(`--flightctl-config` selects another file). It puts the quadlet or systemd unit and the exporter
+config of every exporter on the host into one inline config provider named
+`jumpstarter-exporters` in the device spec. Other config providers and the
+applications of the device are left alone, and so are files of exporters that this run does not
+process. `--dry-run` shows the files that would change.
+
+What differs from SSH:
+
+* For configuration-only updates, the Flight Control agent writes the files,
+  and the host image must carry an `afterUpdating` hook that reloads systemd and starts the
+  exporter or sends it `SIGHUP`, so that a leased exporter restarts once the lease ends.
+* The device must not be owned by a fleet: Flight Control rejects spec changes for such a device.
+* `apply` reads the device and patches it only if it has not changed since. When something else
+  changed the device in between, the patch fails and `apply` has to run again.
+* No other config provider of the device may deliver the same files: Flight Control rejects a
+  spec in which two providers write the same path.
+* The exporter container image is not compared with the registry. Pin a tag or digest in the
+  template to roll out a new image.
+* `apply --prune` removes the files of exporters that are no longer in the host's inventory
+  from the device spec, so Flight Control stops them. Like the pruning of Exporter objects, an
+  exporter filter limits it to the exporters the filter matches. Without `--prune`, `apply`
+  names them and leaves them. Exporters that are dead, unmanaged or left out by an exporter filter
+  are still in the inventory and keep their files. `apply --prune` also visits a host none of
+  whose exporters it syncs, such as one whose last exporter was removed, but only to prune.
+* The Flight Control agent keeps writing the exporter config as it is in the device spec. An
+  exporter that renews its token writes the new one to the same file and the agent overwrites it
+  again, so run `apply` regularly to bring the current token back into the spec.
+
+### Lease-aware Flight Control OS updates
+
+Set `spec.management.flightctl.manageBootc: true` on a standalone Flight Control
+sidekick and pin `spec.containerImage` to the bootc image manifest digest for that
+host's architecture. Change that digest in Git to request a new OS image.
+The exporter service image is configured separately in the exporter template.
+
+When the deployment pipeline runs `apply`, it disables new regular leases for
+every exporter in the sidekick's inventory, including exporters omitted by an
+exporter filter. It gives a lease that the controller was assigning at that
+moment a few seconds to show up, then waits for assigned leases and exporter
+lease hooks to finish. It submits the image and any exporter file changes to
+Flight Control in the same patch. Flight Control reboots the device. Once it
+reports the requested booted digest, is online and has applied the patch,
+`apply` restores each exporter's Git-configured lease eligibility.
+
+`apply` does not drain a sidekick with an unmanaged exporter, an exporter that
+belongs to no Jumpstarter instance, or an exporter that has no Exporter object
+yet, such as a new exporter that an exporter filter leaves out: it reports them
+and leaves the OS image alone. Files still reach such a sidekick when its OS
+image is current. A sidekick whose device still has files of exporters that are
+no longer in its inventory is not rolled out until an `apply --prune` that
+selects those exporters removes them, since they may still run there. A
+sidekick is only rolled out when `apply` syncs one of its exporters, so a
+sidekick whose exporters are all filtered out, dead or unmanaged keeps its OS
+image, even when `apply --prune` visits it.
+
+The pipeline's Jumpstarter credentials need permission to list leases in the
+exporter namespaces. The default rollout timeout is one hour per sidekick.
+Override it with `--bootc-rollout-timeout`. If a run stops while a sidekick is
+draining or updating, rerun `apply` to resume where it stopped; exporters that
+were already restored are not drained again. When Flight Control rolls an
+update back, `apply` stops waiting, reports the agent's error and leaves the
+exporters drained. Fix the cause, for example point `spec.containerImage` at an
+image that boots, and rerun `apply`: the drain moves to the new image.
+`--dry-run` previews the rollout without changing lease eligibility.
+
+Jumpstarter's `--allow-disabled` override can create leases during maintenance.
+Keep it out of use on the sidekick while the rollout is in progress. Manage the
+sidekick's OS image through this apply path so every reboot goes through the drain.
+
 ## Design details
 
 * We want this tool to be modular, will start by interfacing with the exporter-hosts via simple ssh
