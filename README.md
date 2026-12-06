@@ -430,7 +430,9 @@ What differs from SSH:
   exporter filter limits it to the exporters the filter matches. Without `--prune`, `apply`
   names them and leaves them. Exporters that are dead, unmanaged or left out by an exporter filter
   are still in the inventory and keep their files. `apply --prune` also visits a host none of
-  whose exporters it syncs, such as one whose last exporter was removed, but only to prune.
+  whose exporters it syncs, such as one whose last exporter was removed, but only to prune. On a
+  host that is to reboot into a new OS image, pruning waits until the host runs that image (see
+  below).
 * The Flight Control agent keeps writing the exporter config as it is in the device spec. An
   exporter that renews its token writes the new one to the same file and the agent overwrites it
   again, so run `apply` regularly to bring the current token back into the spec.
@@ -442,39 +444,60 @@ sidekick and pin `spec.containerImage` to the bootc image manifest digest for th
 host's architecture. Change that digest in Git to request a new OS image.
 The exporter service image is configured separately in the exporter template.
 
-When the deployment pipeline runs `apply`, it disables new regular leases for
-every exporter in the sidekick's inventory, including exporters omitted by an
-exporter filter. It gives a lease that the controller was assigning at that
-moment a few seconds to show up, then waits for assigned leases and exporter
-lease hooks to finish. It submits the image and any exporter file changes to
-Flight Control in the same patch. Flight Control reboots the device. Once it
-reports the requested booted digest, is online and has applied the patch,
-`apply` restores each exporter's Git-configured lease eligibility.
+`apply` submits the image and any exporter file changes to Flight Control in one
+patch and moves on: it does not wait for the device to reboot. A sidekick is only
+rolled out when `apply` syncs one of its exporters, so a sidekick whose exporters
+are all filtered out, dead or unmanaged keeps its OS image, even when
+`apply --prune` visits it. Until the device boots the image, every run reports that
+it has not, with the last update status that its agent reported.
 
-`apply` does not drain a sidekick with an unmanaged exporter, an exporter that
-belongs to no Jumpstarter instance, or an exporter that has no Exporter object
-yet, such as a new exporter that an exporter filter leaves out: it reports them
-and leaves the OS image alone. Files still reach such a sidekick when its OS
-image is current. A sidekick whose device still has files of exporters that are
-no longer in its inventory is not rolled out until an `apply --prune` that
-selects those exporters removes them, since they may still run there. A
-sidekick is only rolled out when `apply` syncs one of its exporters, so a
-sidekick whose exporters are all filtered out, dead or unmanaged keeps its OS
-image, even when `apply --prune` visits it.
+The sidekick drains its exporters itself. `apply` puts two files into the
+`jumpstarter-exporters` config provider of every Flight Control host:
+`/etc/jumpstarter/drain-exporters.sh` and a `beforeRebooting` hook,
+`/etc/flightctl/hooks.d/beforerebooting/50-jumpstarter-drain.yaml`, that runs it.
+Once the agent has staged a new OS image, and before it reboots into it, the hook
+sends `SIGHUP` to every running exporter that has a config in
+`/etc/jumpstarter/exporters`, and sends it again every few seconds until the
+exporter exits. An idle exporter exits at once. A leased exporter exits once its
+lease and its `afterLease` hook are done. A drop-in in `/run` keeps systemd from
+restarting the exporters that exited, so the reboot ends the drain and the exporters
+start on the new image. Exporters that were stopped before the drain stay as they
+are.
 
-The pipeline's Jumpstarter credentials need permission to list leases in the
-exporter namespaces. The default rollout timeout is one hour per sidekick.
-Override it with `--bootc-rollout-timeout`. If a run stops while a sidekick is
-draining or updating, rerun `apply` to resume where it stopped; exporters that
-were already restored are not drained again. When Flight Control rolls an
-update back, `apply` stops waiting, reports the agent's error and leaves the
-exporters drained. Fix the cause, for example point `spec.containerImage` at an
-image that boots, and rerun `apply`: the drain moves to the new image.
-`--dry-run` previews the rollout without changing lease eligibility.
+The drain reaches the exporters whose files are on the host, including unmanaged
+ones. While the device is to reboot into a new image, `apply --prune` keeps the
+files of the exporters that it would prune, so that the drain reaches them too, and
+prunes them once the device runs the new image.
 
-Jumpstarter's `--allow-disabled` override can create leases during maintenance.
-Keep it out of use on the sidekick while the rollout is in progress. Manage the
-sidekick's OS image through this apply path so every reboot goes through the drain.
+Flight Control gives every hook a time limit, and the agent does nothing else while
+a hook runs: it neither reports status nor takes a new spec.
+`spec.management.flightctl.drainTimeout` is that limit for the drain. It defaults
+to `48h`; set it to the longest lease that the exporters allow. When it runs out,
+the hook starts the exporters again and fails, and Flight Control fails the update
+instead of rebooting. The device keeps running its current image, but the new image
+stays staged: a reboot that something else causes, such as a power cut, boots into
+it without a drain. The agent tries the update again, with a new drain, on the next
+change to the device spec. That includes the exporter files that `apply` updates,
+for example when an exporter token changes. To retry on purpose, change the spec,
+for example `drainTimeout`, and run `apply`.
+
+While the drain runs, Flight Control shows the device as disconnected after five
+minutes, and changes that `apply` makes in the meantime reach the device once the
+drain is over. Two timers start the exporters again when the drain cannot: one ten
+minutes after `drainTimeout`, for a drain that the agent killed, and one ten
+minutes after a drain that succeeded, for an agent that does not reboot after all.
+The reboot removes them.
+
+The drain only covers reboots that Flight Control performs for an OS update. A
+reboot or `bootc upgrade` started on the host does not drain it. An exporter with
+an `afterLease` hook reports itself available after the hook, before it exits, so
+the controller can still assign it a lease in that moment; the reboot ends that
+lease.
+
+Before the drain moved to the sidekicks, `apply` drained them by disabling their
+Exporter objects, marked with the `jumpstarter.dev/bootc-drain` annotation. The
+next `apply` that syncs such an exporter gives it back the lease eligibility
+configured in Git. `--bootc-rollout-timeout` is deprecated and has no effect.
 
 ## Design details
 

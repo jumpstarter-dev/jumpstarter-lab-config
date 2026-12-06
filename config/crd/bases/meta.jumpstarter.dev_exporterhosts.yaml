@@ -80,9 +80,15 @@ spec:
                           device by a label, such as the alias label that the agent sets to the hostname.
                         minProperties: 1
                         type: object
+                      drainTimeout:
+                        description: |-
+                          DrainTimeout is how long the host waits for its exporters to finish their leases before it
+                          reboots into a new OS image. Set it to the longest lease that the exporters allow. When it runs
+                          out, the host starts its exporters again and Flight Control fails the update. Defaults to 48h.
+                        type: string
                       manageBootc:
-                        description: ManageBootc rolls out the host OS image after
-                          draining its exporters.
+                        description: ManageBootc makes apply roll out spec.containerImage
+                          as the OS image of the device.
                         type: boolean
                     required:
                     - deviceSelector

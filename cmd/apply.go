@@ -51,10 +51,6 @@ var applyCmd = &cobra.Command{
 		printCredentials, _ := cmd.Flags().GetBool("print-exporter-credentials")
 		parallel, _ := cmd.Flags().GetInt("parallel")
 		flightctlConfig, _ := cmd.Flags().GetString("flightctl-config")
-		bootcTimeout, _ := cmd.Flags().GetDuration("bootc-rollout-timeout")
-		if bootcTimeout <= 0 {
-			return fmt.Errorf("--bootc-rollout-timeout must be positive")
-		}
 
 		// Determine config file path
 		configFilePath := defaultConfigFile
@@ -103,7 +99,6 @@ var applyCmd = &cobra.Command{
 		}
 		// create a serviceParametersMap to store the service parameters for the exporters in the jumpstarter instances
 		serviceParametersMap := make(map[string]template.ServiceParameters)
-		instances := make(map[string]*instance.Instance)
 
 		for _, inst := range cfg.Loaded.JumpstarterInstances {
 			instanceCopy := inst.DeepCopy()
@@ -116,8 +111,6 @@ var applyCmd = &cobra.Command{
 			if err != nil {
 				return fmt.Errorf("error creating instance for %s: %w", inst.Name, err)
 			}
-
-			instances[inst.Name] = instanceClient
 
 			if err := instanceClient.SyncClients(context.Background(), cfg, clientFilter); err != nil {
 				return fmt.Errorf("error syncing clients for %s: %w", inst.Name, err)
@@ -144,7 +137,7 @@ var applyCmd = &cobra.Command{
 		}
 
 		exporterHostSyncer := host.NewExporterHostSyncer(cfg, tapplier, serviceParametersMap, dryRun, prune, debugConfigs,
-			exporterFilter, parallel, flightctlConfig, instances, bootcTimeout)
+			exporterFilter, parallel, flightctlConfig)
 
 		err = exporterHostSyncer.SyncExporterHosts(cmd.Context())
 		if err != nil {
@@ -182,8 +175,10 @@ func init() {
 	applyCmd.Flags().String("filter-exporters", "", "Regexp pattern to filter exporters by name")
 	applyCmd.Flags().Bool("print-exporter-credentials", false, "Print connection details for exporters")
 	applyCmd.Flags().Int("parallel", 10, "Number of hosts to process in parallel during ssh operation (0 for sequential)")
-	applyCmd.Flags().Duration("bootc-rollout-timeout", time.Hour,
-		"Maximum time per Flight Control host for draining and updating bootc")
+	// Pipelines written for the drain that apply used to run still pass it
+	applyCmd.Flags().Duration("bootc-rollout-timeout", time.Hour, "Unused")
+	_ = applyCmd.Flags().MarkDeprecated("bootc-rollout-timeout",
+		"Flight Control hosts drain their exporters themselves before they reboot, and apply does not wait for the rollout")
 	applyCmd.Flags().String("flightctl-config", "",
 		"Path to the flightctl client config written by 'flightctl login' (default: where the flightctl CLI keeps it)")
 
