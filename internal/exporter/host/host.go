@@ -35,7 +35,6 @@ import (
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/flightctl"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/ssh"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/template"
-	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/instance"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/templating"
 )
 
@@ -68,11 +67,6 @@ type ExporterHostSyncer struct {
 	parallelism          int
 	// flightctlConfigPath is the flightctl client config to use; empty means where the flightctl CLI keeps it.
 	flightctlConfigPath string
-	bootcTimeout        time.Duration
-	// bootcSettle is how long a bootc drain waits after disabling the exporters before it checks
-	// their leases.
-	bootcSettle time.Duration
-	instances   map[string]*instance.Instance
 	// prune removes the files of exporters that are no longer on a Flight Control host.
 	prune bool
 }
@@ -83,9 +77,7 @@ func NewExporterHostSyncer(cfg *config.Config,
 	dryRun, prune, debugConfigs bool,
 	exporterFilter *regexp.Regexp,
 	parallelism int,
-	flightctlConfigPath string,
-	instances map[string]*instance.Instance,
-	bootcTimeout time.Duration) *ExporterHostSyncer {
+	flightctlConfigPath string) *ExporterHostSyncer {
 	return &ExporterHostSyncer{
 		cfg:                  cfg,
 		tapplier:             tapplier,
@@ -96,9 +88,6 @@ func NewExporterHostSyncer(cfg *config.Config,
 		exporterFilter:       exporterFilter,
 		parallelism:          parallelism,
 		flightctlConfigPath:  flightctlConfigPath,
-		instances:            instances,
-		bootcTimeout:         bootcTimeout,
-		bootcSettle:          bootcPollInterval,
 		// this provides 10 minutes of retries with a max delay of 120 seconds
 		retryConfig: RetryConfig{
 			MaxAttempts:       9,

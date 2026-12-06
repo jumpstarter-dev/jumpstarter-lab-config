@@ -3,6 +3,7 @@ package config_lint
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/config"
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/exporter/template"
@@ -84,6 +85,11 @@ func validateExporterHostManagement(cfg *config.Config) map[string][]error {
 				errorsByFile[sourceFile] = append(errorsByFile[sourceFile], fmt.Errorf(
 					"ExporterHost %s: management.flightctl.manageBootc requires spec.containerImage pinned to a sha256 digest", name))
 			}
+		}
+		// The drain hook on the host counts it in whole seconds
+		if timeout := flightCtl.DrainTimeout; timeout != nil && timeout.Duration < time.Second {
+			errorsByFile[sourceFile] = append(errorsByFile[sourceFile], fmt.Errorf(
+				"ExporterHost %s: management.flightctl.drainTimeout must be at least 1s", name))
 		}
 		if host.Spec.Management.SSH != nil {
 			errorsByFile[sourceFile] = append(errorsByFile[sourceFile], fmt.Errorf(

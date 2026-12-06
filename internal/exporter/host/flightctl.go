@@ -18,10 +18,12 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/google/go-cmp/cmp"
 	"k8s.io/utils/ptr"
@@ -35,6 +37,8 @@ import (
 type flightctlFiles struct {
 	// exporters holds the files of the exporters that this run syncs.
 	exporters []template.ExporterHostFiles
+	// host holds the files that the host needs whatever exporters it carries, such as the drain hook.
+	host []template.HostFile
 	// inventory holds the names of every exporter on the host, including the ones this run skips.
 	inventory map[string]bool
 	// prune removes the files of exporters that are not in the inventory.
@@ -48,9 +52,24 @@ type flightctlFiles struct {
 type retiredExporters struct {
 	// pruned lose their files in this run.
 	pruned []string
+	// held would be pruned, and keep their files until the device runs its new OS image.
+	held []string
 	// kept keep them: the run does not prune them.
 	kept []string
 }
+
+// retirement is what a run does with the files of an exporter that is not in the inventory.
+type retirement int
+
+const (
+	// keepRetired leaves the files: the run does not prune the exporter.
+	keepRetired retirement = iota
+	// holdRetired leaves the files while the device is to reboot into a new OS image. The exporter may
+	// still run, and the drain before the reboot only reaches the exporters whose files are on the host.
+	// Pruning it after the reboot stops it the way any pruning does.
+	holdRetired
+	pruneRetired
+)
 
 // syncFlightctlHost renders the exporters of a host and hands their files to flightctl.
 // The host is updated in one step, so one exporter that fails to render holds back the whole host.
@@ -62,7 +81,9 @@ func (e *ExporterHostSyncer) syncFlightctlHost(
 		return err
 	}
 
-	files := flightctlFiles{inventory: make(map[string]bool, len(w.allInstances)), prune: e.prune, filter: e.exporterFilter}
+	management := w.host.Spec.Management.FlightCtl
+	files := flightctlFiles{host: drainHostFiles(management), inventory: make(map[string]bool, len(w.allInstances)),
+		prune: e.prune, filter: e.exporterFilter}
 	for _, exporterInstance := range w.instances {
 		tcfg, err := e.renderExporterInstance(exporterInstance, out)
 		if err != nil {
@@ -86,34 +107,12 @@ func (e *ExporterHostSyncer) syncFlightctlHost(
 		files.inventory[name] = true
 	}
 
-	management := w.host.Spec.Management.FlightCtl
 	// A run that syncs none of the exporters of the host only visits it to prune, and leaves its OS alone
+	image := ""
 	if management.ManageBootc && len(w.instances) > 0 {
-		return e.rolloutFlightctlBootc(ctx, client, w, files, out)
+		image = w.host.Spec.ContainerImage
 	}
-	return applyFlightctlFiles(ctx, client, management.DeviceSelector, files, e.dryRun, out)
-}
-
-// applyFlightctlFiles puts the files into the spec of the selected device.
-// It does not restart anything: the flightctl agent writes the files, and the hooks on the host
-// decide when it is safe to restart an exporter.
-func applyFlightctlFiles(
-	ctx context.Context,
-	client *flightctl.Client,
-	selector map[string]string,
-	files flightctlFiles,
-	dryRun bool,
-	out *OutputBuffer,
-) error {
-	device, err := client.FindDevice(ctx, selector)
-	if err != nil {
-		return err
-	}
-	if err := requireStandaloneDevice(device); err != nil {
-		return err
-	}
-	_, err = updateFlightctlFiles(ctx, client, device, files, dryRun, out)
-	return err
+	return applyFlightctlDevice(ctx, client, management.DeviceSelector, files, image, e.dryRun, out)
 }
 
 func requireStandaloneDevice(device *flightctl.Device) error {
@@ -124,45 +123,91 @@ func requireStandaloneDevice(device *flightctl.Device) error {
 		"from the fleet template and rejects changes to the device", device.Metadata.Name, device.Metadata.Owner)
 }
 
-// updateFlightctlFiles puts the files into the spec of a standalone device and reports whether it
-// submitted a change.
-func updateFlightctlFiles(ctx context.Context, client *flightctl.Client, device *flightctl.Device,
-	files flightctlFiles, dryRun bool, out *OutputBuffer) (bool, error) {
+// applyFlightctlDevice puts the files, and image unless it is empty, into the spec of the selected
+// device in one update. It neither restarts nor reboots anything: the flightctl agent writes the files
+// and the hooks on the host decide when it is safe to restart an exporter. Before the agent reboots
+// into a new image, the drain hook among the files waits until the exporters are not leased.
+func applyFlightctlDevice(
+	ctx context.Context,
+	client *flightctl.Client,
+	selector map[string]string,
+	files flightctlFiles,
+	image string,
+	dryRun bool,
+	out *OutputBuffer,
+) error {
+	device, err := client.FindDevice(ctx, selector)
+	if err != nil {
+		return err
+	}
+	if err := requireStandaloneDevice(device); err != nil {
+		return err
+	}
 	current, others, err := flightctl.SplitConfig(device.Config())
 	if err != nil {
-		return false, err
+		return err
 	}
 
-	desired, retired := files.desired(current)
+	// newImage is the OS image to submit, empty when the device already has image in its spec
+	newImage := ""
+	if image != "" && device.OSImage() != image {
+		newImage = image
+	}
+	desired, retired := files.desired(current, newImage != "" || osUpdatePending(device))
 	retired.report(out)
-	if !printFileChanges(current, desired, out) {
-		return false, nil
+	filesChanged := printFileChanges(current, desired, out)
+	if newImage != "" {
+		out.Printf("            💿 New OS image: %s\n", newImage)
+	} else if image != "" && osUpdatePending(device) {
+		reportPendingImage(device, out)
+	}
+	if !filesChanged && newImage == "" {
+		return nil
 	}
 	out.MarkChanged()
 
 	name := device.Metadata.Name
 	if dryRun {
 		out.Printf("        📄 Would update flightctl device %s\n", name)
-		return false, nil
+		return nil
 	}
 
-	config, err := flightctl.JoinConfig(others, desired)
-	if err != nil {
-		return false, err
+	var config []json.RawMessage
+	if filesChanged {
+		if config, err = flightctl.JoinConfig(others, desired); err != nil {
+			return err
+		}
 	}
-	if err := client.SetDeviceConfig(ctx, device, config); err != nil {
-		return false, err
+	if err := client.UpdateDevice(ctx, device, config, newImage); err != nil {
+		return err
 	}
 	out.Printf("        ✅ flightctl device %s updated, its agent applies the change on its next sync\n", name)
-	return true, nil
+	return nil
+}
+
+// osUpdatePending reports whether the spec of the device pins an OS image by digest that the device
+// has not booted. An image that is not pinned cannot be compared with what the device booted.
+func osUpdatePending(device *flightctl.Device) bool {
+	_, digest, pinned := strings.Cut(device.OSImage(), "@")
+	return pinned && device.Status.OS.ImageDigest != digest
+}
+
+// reportPendingImage says that the device has not booted the image in its spec yet, and what its
+// agent last reported about the update. The agent drains the exporters before it reboots, which
+// takes as long as their leases, and it does not report while the drain runs.
+func reportPendingImage(device *flightctl.Device, out *OutputBuffer) {
+	out.Printf("        ⏳ flightctl device %s has not booted %s yet\n", device.Metadata.Name, device.OSImage())
+	if condition := device.UpdatingCondition(); condition != nil {
+		out.Printf("            Last update report: %s: %s\n", condition.Reason, condition.Message)
+	}
 }
 
 // desired returns the files that the device should carry instead of current, and the exporters that
-// current has files of although they are not in the inventory.
-func (f flightctlFiles) desired(current []flightctl.File) ([]flightctl.File, retiredExporters) {
+// current has files of although they are not in the inventory. osUpdate tells whether the device is
+// to reboot into a new OS image.
+func (f flightctlFiles) desired(current []flightctl.File, osUpdate bool) ([]flightctl.File, retiredExporters) {
 	existing := make(map[string]flightctl.File, len(current))
-	// pruning holds whether this run removes the files of each retired exporter
-	pruning := make(map[string]bool)
+	retiring := make(map[string]retirement)
 	var remove []string
 	for _, file := range current {
 		existing[file.Path] = file
@@ -170,30 +215,40 @@ func (f flightctlFiles) desired(current []flightctl.File) ([]flightctl.File, ret
 		if !ok || f.inventory[name] {
 			continue
 		}
-		pruning[name] = f.prune && (f.filter == nil || f.filter.MatchString(name))
-		if pruning[name] {
+		switch {
+		case !f.prune || (f.filter != nil && !f.filter.MatchString(name)):
+			retiring[name] = keepRetired
+		case osUpdate:
+			retiring[name] = holdRetired
+		default:
+			retiring[name] = pruneRetired
 			remove = append(remove, file.Path)
 		}
 	}
 
-	var set []flightctl.File
+	wanted := slices.Clone(f.host)
 	for _, exporter := range f.exporters {
-		for _, file := range []template.HostFile{exporter.ContainerUnit, exporter.ServiceUnit, exporter.Config} {
-			if file.Content == "" {
-				remove = append(remove, file.Path)
-				continue
-			}
-			// Git sets the content and the mode. Like a file rewritten over SSH, the file keeps its owner.
-			set = append(set, flightctl.File{Path: file.Path, Content: file.Content, Mode: ptr.To(int(file.Mode)),
-				User: existing[file.Path].User, Group: existing[file.Path].Group})
+		wanted = append(wanted, exporter.ContainerUnit, exporter.ServiceUnit, exporter.Config)
+	}
+	var set []flightctl.File
+	for _, file := range wanted {
+		if file.Content == "" {
+			remove = append(remove, file.Path)
+			continue
 		}
+		// Git sets the content and the mode. Like a file rewritten over SSH, the file keeps its owner.
+		set = append(set, flightctl.File{Path: file.Path, Content: file.Content, Mode: ptr.To(int(file.Mode)),
+			User: existing[file.Path].User, Group: existing[file.Path].Group})
 	}
 	var retired retiredExporters
-	for _, name := range slices.Sorted(maps.Keys(pruning)) {
-		if pruning[name] {
-			retired.pruned = append(retired.pruned, name)
-		} else {
+	for _, name := range slices.Sorted(maps.Keys(retiring)) {
+		switch retiring[name] {
+		case keepRetired:
 			retired.kept = append(retired.kept, name)
+		case holdRetired:
+			retired.held = append(retired.held, name)
+		case pruneRetired:
+			retired.pruned = append(retired.pruned, name)
 		}
 	}
 	return flightctl.MergeFiles(current, set, remove), retired
@@ -202,6 +257,10 @@ func (f flightctlFiles) desired(current []flightctl.File) ([]flightctl.File, ret
 func (r retiredExporters) report(out *OutputBuffer) {
 	for _, name := range r.pruned {
 		out.Printf("        🗑️ Exporter %s is no longer on this host: pruning its files\n", name)
+	}
+	for _, name := range r.held {
+		out.Printf("        ⏸️ Exporter %s is no longer on this host; keeping its files until the device runs its new OS image, "+
+			"so that the drain before the reboot reaches it\n", name)
 	}
 	for _, name := range r.kept {
 		out.Printf("        ⚠️ Exporter %s is no longer on this host; keeping its files until an apply --prune selects it\n", name)

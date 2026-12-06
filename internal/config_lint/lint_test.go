@@ -3,6 +3,7 @@ package config_lint
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -301,7 +302,12 @@ func TestValidateExporterHostManagement(t *testing.T) {
 					},
 				}},
 				"flightctl": {Spec: v1alphaConfig.ExporterHostSpec{
-					Management: v1alphaConfig.Management{FlightCtl: &v1alphaConfig.FlightCtlDevice{DeviceSelector: selector}},
+					Management: v1alphaConfig.Management{FlightCtl: &v1alphaConfig.FlightCtlDevice{DeviceSelector: selector,
+						DrainTimeout: &metav1.Duration{Duration: time.Hour}}},
+				}},
+				"no-drain-time": {Spec: v1alphaConfig.ExporterHostSpec{
+					Management: v1alphaConfig.Management{FlightCtl: &v1alphaConfig.FlightCtlDevice{DeviceSelector: selector,
+						DrainTimeout: &metav1.Duration{Duration: time.Millisecond}}},
 				}},
 				"ssh": {Spec: v1alphaConfig.ExporterHostSpec{
 					Management: v1alphaConfig.Management{SSH: &v1alphaConfig.SSHCredentials{Host: "ssh"}},
@@ -310,7 +316,7 @@ func TestValidateExporterHostManagement(t *testing.T) {
 			SourceFiles: map[string]map[string]string{
 				"ExporterHost": {
 					"no-selector": "no-selector.yaml", "also-ssh": "also-ssh.yaml",
-					"flightctl": "flightctl.yaml", "ssh": "ssh.yaml",
+					"flightctl": "flightctl.yaml", "no-drain-time": "no-drain-time.yaml", "ssh": "ssh.yaml",
 				},
 			},
 		},
@@ -318,8 +324,9 @@ func TestValidateExporterHostManagement(t *testing.T) {
 
 	errorsByFile := validateExporterHostManagement(cfg)
 
-	assert.Len(t, errorsByFile, 2)
+	assert.Len(t, errorsByFile, 3)
 	assert.ErrorContains(t, errorsByFile["no-selector.yaml"][0], "deviceSelector needs at least one label")
+	assert.ErrorContains(t, errorsByFile["no-drain-time.yaml"][0], "drainTimeout must be at least 1s")
 	assert.ErrorContains(t, errorsByFile["also-ssh.yaml"][0], "management.ssh and management.flightctl are mutually exclusive")
 }
 
