@@ -132,6 +132,12 @@ Detected changes to apply:
 
 ### Real apply to targets
 
+To restart a selected SSH-managed exporter immediately, even when its files
+are unchanged, preview with `jumpstarter-lab-config apply --dry-run --force-restart --filter-exporters '^board-01$'`.
+Remove `--dry-run` to restart. This interrupts active leases. Without a filter,
+`--force-restart` targets all eligible SSH-managed exporters. It skips hosts
+undergoing a bootc upgrade and does not affect Flight Control rollouts.
+
 ```shell
 export KUBECONFIG=~/.kube/config-from-secret
 
