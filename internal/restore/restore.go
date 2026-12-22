@@ -38,6 +38,7 @@ type Options struct {
 	StateFile, Phase  string
 	DryRun, Resume    bool
 	Verbose, Progress bool
+	Confirm           func(State) error
 }
 
 type run struct {
@@ -240,6 +241,12 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 			}
 		}
 		return nil
+	}
+	if r.Confirm == nil {
+		return fmt.Errorf("restore requires target confirmation")
+	}
+	if err := r.Confirm(r.State); err != nil {
+		return err
 	}
 	if err := r.save(); err != nil {
 		return err

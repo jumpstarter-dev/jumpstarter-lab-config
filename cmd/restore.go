@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/restore"
 	"github.com/spf13/cobra"
@@ -11,6 +13,19 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+func confirmRestore(cmd *cobra.Command, target restore.State) error {
+	fmt.Fprintf(cmd.OutOrStdout(), "\nContext:   %s\nServer:    %s\nNamespace: %s\nType the context name to confirm restore: ",
+		target.Context, target.Server, target.Namespace)
+	line, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
+	if err != nil {
+		return fmt.Errorf("restore cancelled: could not read confirmation: %w", err)
+	}
+	if strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r") != target.Context {
+		return fmt.Errorf("restore cancelled: context name does not match")
+	}
+	return nil
+}
 
 func init() {
 	var o restore.Options
@@ -76,6 +91,7 @@ func init() {
 			if err != nil {
 				return err
 			}
+			o.Confirm = func(target restore.State) error { return confirmRestore(cmd, target) }
 			return restore.Run(cmd.Context(), c, b, o, out)
 		},
 	}

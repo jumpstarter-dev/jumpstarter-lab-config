@@ -59,6 +59,10 @@ replica suspension support, and cert-manager with the operator's self-signed CA.
 Disable automatic sync and self-healing on the relevant Argo CD Applications.
 The command checks these applications but never modifies them.
 
+After preflight, each live invocation (including `--resume`) displays the
+context, API server and namespace. Type the exact context name and press Enter
+to proceed. `--dry-run` and `--extract-only` skip confirmation.
+
 Interactive restores show progress bars with percentages and object counts.
 Use `-v` or `--verbose` for individual resource operations. Redirected output
 uses plain summaries instead of progress bars.
