@@ -588,7 +588,7 @@ func TestPruneVisitsAFlightctlHostWithoutExportersToSync(t *testing.T) {
 	for _, prune := range []bool{false, true} {
 		t.Run(fmt.Sprintf("prune=%t", prune), func(t *testing.T) {
 			fake := &fakeFlightctl{device: device}
-			e := NewExporterHostSyncer(cfg, tapplier, nil, false, prune, false, nil, 1, fake.login(t), nil, time.Second)
+			e := NewExporterHostSyncer(cfg, tapplier, nil, false, prune, false, false, nil, 1, fake.login(t), nil, time.Second)
 
 			require.NoError(t, e.SyncExporterHosts(t.Context()))
 
