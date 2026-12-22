@@ -47,7 +47,7 @@ systemctl() {
 	"kill --kill-whom=main") hangup "$unit" ;;
 	"stop --") (cd "$fake/timers" && rm -f -- $unit) ;;
 	"start --no-block") echo active >"$fake/state/$unit" ;;
-	"daemon-reload ") ;;
+	"daemon-reload ") [[ -z ${FAKE_RELOAD_FAILS-} ]] ;;
 	*)
 		echo "unexpected: systemctl $*" >&2
 		return 1

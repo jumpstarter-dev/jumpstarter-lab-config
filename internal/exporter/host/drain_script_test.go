@@ -197,3 +197,17 @@ func TestReleaseStartsTheHeldExporters(t *testing.T) {
 	assert.Equal(t, "inactive", h.state("stopped.service"))
 	assert.NoFileExists(t, filepath.Join(h.root, drainDropin))
 }
+
+func TestReleaseStartsTheHeldExportersWhenTheReloadFails(t *testing.T) {
+	h := newDrainHost(t)
+	h.exporter(drainUnit, "active", 5000, 0)
+	stderr, err := h.run(nil, "drain", "3600")
+	require.NoError(t, err, stderr)
+	require.Equal(t, "failed", h.state(drainUnit))
+
+	stderr, err = h.run([]string{"FAKE_RELOAD_FAILS=1"}, "release")
+
+	require.NoError(t, err, stderr)
+	assert.Contains(t, stderr, "reloading systemd failed")
+	assert.Equal(t, "active", h.state(drainUnit))
+}

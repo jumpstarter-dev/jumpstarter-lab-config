@@ -35,7 +35,8 @@ declare -A signaled=()
 release() {
 	local paths=(/run/systemd/system/*.service.d/"$dropin") path unit
 	rm -f -- "${paths[@]}"
-	systemctl daemon-reload
+	# Without the drop-ins no later release finds the exporters, so start them even if this fails
+	systemctl daemon-reload || echo "reloading systemd failed" >&2
 	for path in "${paths[@]}"; do
 		unit=${path%/*}
 		unit=${unit##*/}
