@@ -147,7 +147,7 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 	}
 	r := &run{Options: opts, c: c, items: items, out: out, name: items["Jumpstarter"][0].GetName()}
 	fmt.Fprintf(out, "Target: %s/%s\n", r.Context, r.Namespace)
-	r.section("Preflight")
+	r.section("🔍 Preflight")
 	defer func() {
 		if r.barActive {
 			fmt.Fprintln(out)
@@ -232,7 +232,7 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 	}
 	r.log("Preflight passed")
 	if r.DryRun {
-		r.section("Dry run")
+		r.section("📄 Dry run")
 		for idx := start; idx < len(steps); idx++ {
 			r.log("[%d/%d] %s", idx+1, len(steps), steps[idx].description)
 			if r.Phase != "all" {
@@ -246,7 +246,7 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 	}
 	r.log("Checkpoint: %s", r.StateFile)
 	for idx := start; idx < len(steps); idx++ {
-		fmt.Fprintf(out, "\n[%d/%d] %s\n", idx+1, len(steps), steps[idx].description)
+		fmt.Fprintf(out, "\n🔄 [%d/%d] %s\n", idx+1, len(steps), steps[idx].description)
 		if err := steps[idx].execute(ctx); err != nil {
 			return fmt.Errorf("%s failed; checkpoint %s: %w", r.Next, r.StateFile, err)
 		}
@@ -259,9 +259,9 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 		}
 	}
 	if r.Next == "done" {
-		fmt.Fprintln(out, "\nRestore complete")
+		fmt.Fprintln(out, "\n✅ Restore complete")
 	} else {
-		fmt.Fprintf(out, "\nNext phase: %s. Continue with --resume %s\n", r.Next, r.StateFile)
+		fmt.Fprintf(out, "\n⏸️  Next phase: %s. Continue with --resume %s\n", r.Next, r.StateFile)
 	}
 	return nil
 }
