@@ -4,15 +4,19 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestRestoreProgress(t *testing.T) {
@@ -76,6 +80,16 @@ func TestSignerMigration(t *testing.T) {
 func TestGitOpsGuard(t *testing.T) {
 	js := blank("Jumpstarter", "jumpstarter", "lab")
 	js.SetAnnotations(map[string]string{"argocd.argoproj.io/tracking-id": "managed:operator.jumpstarter.dev/Jumpstarter:lab/jumpstarter"})
+	for _, listErr := range []error{&meta.NoKindMatchError{}, os.ErrPermission} {
+		r := run{c: fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+				return listErr
+			},
+		}).Build()}
+		if err := r.checkGitOps(t.Context(), js); (err != nil) != (listErr == os.ErrPermission) {
+			t.Fatalf("unexpected decision for list error %v: %v", listErr, err)
+		}
+	}
 	for _, tc := range []struct {
 		name      string
 		automated map[string]any

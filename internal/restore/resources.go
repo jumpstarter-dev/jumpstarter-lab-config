@@ -367,13 +367,14 @@ func (r *run) verifyResources(ctx context.Context, suspended bool) error {
 
 func (r *run) checkGitOps(ctx context.Context, js *object) error {
 	apps, err := r.list(ctx, "Application")
-	tracking := strings.Split(js.GetAnnotations()["argocd.argoproj.io/tracking-id"], ":")[0]
 	if err != nil {
-		if tracking == "" && meta.IsNoMatchError(err) {
+		if meta.IsNoMatchError(err) {
+			r.log("Argo CD Application API not installed; skipping sync checks")
 			return nil
 		}
 		return fmt.Errorf("cannot verify Argo CD applications: %w", err)
 	}
+	tracking := strings.Split(js.GetAnnotations()["argocd.argoproj.io/tracking-id"], ":")[0]
 	found := tracking == ""
 	for _, app := range apps {
 		matches := tracking == app.GetName()

@@ -157,6 +157,15 @@ func (r *run) restoreTrust(ctx context.Context) error {
 			return fmt.Errorf("%s: %w", n, err)
 		}
 	}
+	// The operator may not watch the CA Secret. Request publication even on a retry.
+	before := js.DeepCopy()
+	if err := unstructured.SetNestedField(js.Object, time.Now().UTC().Format(time.RFC3339Nano),
+		"metadata", "annotations", "jumpstarter.dev/restore-reconcile-at"); err != nil {
+		return err
+	}
+	if err := r.c.Patch(ctx, js, client.MergeFrom(before)); err != nil {
+		return fmt.Errorf("trigger operator reconciliation after restoring trust: %w", err)
+	}
 	if err := r.until(ctx, "restored CA issuer", func(ctx context.Context) (bool, error) {
 		i, err := r.get(ctx, kindIssuer, name+"-issuer")
 		return err == nil && condition(i, "Ready"), client.IgnoreNotFound(err)

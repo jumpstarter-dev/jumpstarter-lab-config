@@ -57,7 +57,8 @@ export PATH="${HOME}/.local/bin:${PATH}"
 trusted backup, an existing namespace, a running Jumpstarter operator with
 replica suspension support, and cert-manager with the operator's self-signed CA.
 Disable automatic sync and self-healing on the relevant Argo CD Applications.
-The command checks these applications but never modifies them.
+The command checks these applications but never modifies them. If the Argo CD
+Application API is absent, it skips this check. Read errors still block restore.
 
 After preflight, each live invocation (including `--resume`) displays the
 context, API server and namespace. Type the exact context name and press Enter
@@ -95,7 +96,8 @@ jumpstarter-lab-config restore --resume restore-state.yaml --phase resume
    via the Jumpstarter CR. Existing target configuration is preserved. If the CR
    is absent, edit the backup's domain and endpoints for the target before use.
    The operator provisions missing resources. Restore replaces the CA and signing
-   keys and reissues managed leaf certificates against the restored CA.
+   keys, annotates the Jumpstarter CR to trigger CA publication by the operator,
+   and reissues managed leaf certificates against the restored CA.
 2. **resources** overwrites matching clients, exporters, policies, credential
    Secrets and leases, restoring status and remapping ownership. Unrelated
    Secrets and objects absent from the backup are not pruned. Lease exporter
