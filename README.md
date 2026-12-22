@@ -503,7 +503,8 @@ Two limits come from the exporter itself. It passes `SIGHUP` on to the processes
 its drivers run, so a lease that is active when the drain starts can lose one, such as
 a QEMU virtual machine; processes that start later are safe. And when a client ends its
 session, the exporter can report itself available before it exits, so the controller can
-still assign it a lease in that moment, which the exporter's exit ends.
+still assign it a lease in that moment. That lease waits, with its time running, until the
+exporter is back after the reboot.
 
 Before the drain moved to the sidekicks, `apply` drained them by disabling their
 Exporter objects, marked with the `jumpstarter.dev/bootc-drain` annotation. The
