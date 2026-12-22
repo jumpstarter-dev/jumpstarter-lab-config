@@ -25,7 +25,7 @@ func value(o *object, path ...string) string {
 func blank(kind, name, ns string) *object {
 	api := map[string]string{
 		"ConfigMap": "v1", "Namespace": "v1", "Pod": "v1", "Deployment": "apps/v1",
-		"Application": "argoproj.io/v1alpha1", "CertificateRequest": "cert-manager.io/v1",
+		"Application": "argoproj.io/v1alpha1", "CertificateRequest": certManagerAPI,
 	}[kind]
 	for _, f := range files {
 		if kind == f.kind {
@@ -73,7 +73,7 @@ func clean(src *object) *object {
 	a := o.GetAnnotations()
 	delete(a, "kubectl.kubernetes.io/last-applied-configuration")
 	delete(a, "argocd.argoproj.io/tracking-id")
-	if o.GetKind() == "Client" || o.GetKind() == "Exporter" {
+	if o.GetKind() == kindClient || o.GetKind() == kindExporter {
 		if a == nil {
 			a = map[string]string{}
 		}
@@ -88,7 +88,7 @@ func clean(src *object) *object {
 func (r *run) owners(ctx context.Context, src *object) ([]metav1.OwnerReference, error) {
 	var refs []metav1.OwnerReference
 	for _, ref := range src.GetOwnerReferences() {
-		if src.GetKind() == "Lease" && ref.Kind == "Exporter" {
+		if src.GetKind() == kindLease && ref.Kind == kindExporter {
 			continue
 		}
 		owner, err := r.get(ctx, ref.Kind, ref.Name)
@@ -123,7 +123,7 @@ func (r *run) put(ctx context.Context, src *object, status bool) error {
 		o.SetUID(current.GetUID())
 		o.SetResourceVersion(current.GetResourceVersion())
 		o.SetFinalizers(current.GetFinalizers())
-		if len(refs) == 0 && o.GetKind() == "Secret" {
+		if len(refs) == 0 && o.GetKind() == kindSecret {
 			refs = current.GetOwnerReferences()
 		}
 		if tracking := current.GetAnnotations()["argocd.argoproj.io/tracking-id"]; tracking != "" {
@@ -136,7 +136,7 @@ func (r *run) put(ctx context.Context, src *object, status bool) error {
 		}
 	}
 	o.SetOwnerReferences(refs)
-	if r.Verbose || (o.GetKind() == "Secret" && r.trustSecret(o.GetName())) {
+	if r.Verbose || (o.GetKind() == kindSecret && r.trustSecret(o.GetName())) {
 		action := "Updating"
 		if create {
 			action = "Creating"
@@ -156,8 +156,8 @@ func (r *run) put(ctx context.Context, src *object, status bool) error {
 		err = r.c.Update(ctx, o)
 	}
 	if err != nil {
-		if o.GetKind() == "Secret" {
-			return fmt.Errorf("Secret write failed (%s)", apierrors.ReasonForError(err))
+		if o.GetKind() == kindSecret {
+			return fmt.Errorf("secret write failed (%s)", apierrors.ReasonForError(err))
 		}
 		return err
 	}
@@ -174,7 +174,7 @@ func (r *run) put(ctx context.Context, src *object, status bool) error {
 
 func (r *run) credential(s *object) bool {
 	for _, ref := range s.GetOwnerReferences() {
-		if ref.Kind == "Client" || ref.Kind == "Exporter" {
+		if ref.Kind == kindClient || ref.Kind == kindExporter {
 			return true
 		}
 	}
@@ -182,45 +182,45 @@ func (r *run) credential(s *object) bool {
 }
 
 func (r *run) validate() error {
-	for _, kind := range []string{"Client", "Exporter"} {
+	for _, kind := range []string{kindClient, kindExporter} {
 		for _, o := range r.items[kind] {
 			if o.GetUID() == "" && o.GetAnnotations()[migrated] == "" {
 				return fmt.Errorf("%s/%s lacks migration identity", kind, o.GetName())
 			}
 			name := value(o, "status", "credential", "name")
 			if name != "" {
-				s := r.items.find("Secret", name)
+				s := r.items.find(kindSecret, name)
 				if s == nil || !metav1.IsControlledBy(s, o) {
 					return fmt.Errorf("%s/%s missing or inconsistent credential %s", kind, o.GetName(), name)
 				}
 			}
 			if name := value(o, "status", "leaseRef", "name"); name != "" {
-				l := r.items.find("Lease", name)
+				l := r.items.find(kindLease, name)
 				if l == nil || value(l, "status", "exporterRef", "name") != o.GetName() {
 					return fmt.Errorf("%s/%s inconsistent lease %s", kind, o.GetName(), name)
 				}
 			}
 		}
 	}
-	for _, l := range r.items["Lease"] {
+	for _, l := range r.items[kindLease] {
 		name := value(l, "status", "exporterRef", "name")
 		if name != "" {
-			e := r.items.find("Exporter", name)
+			e := r.items.find(kindExporter, name)
 			if e == nil || value(e, "status", "leaseRef", "name") != l.GetName() {
 				return fmt.Errorf("lease %s inconsistent exporter %s", l.GetName(), name)
 			}
 		}
-		if name := value(l, "spec", "clientRef", "name"); name != "" && r.items.find("Client", name) == nil {
+		if name := value(l, "spec", "clientRef", "name"); name != "" && r.items.find(kindClient, name) == nil {
 			return fmt.Errorf("lease %s missing client %s", l.GetName(), name)
 		}
 	}
-	for _, kind := range []string{"Secret", "Client", "Exporter", "Lease", "ExporterAccessPolicy", "Issuer", "Certificate"} {
+	for _, kind := range []string{kindSecret, kindClient, kindExporter, kindLease, kindExporterAccessPolicy, kindIssuer, kindCertificate} {
 		for _, o := range r.items[kind] {
-			if kind == "Secret" && !r.credential(o) && !r.trustSecret(o.GetName()) {
+			if kind == kindSecret && !r.credential(o) && !r.trustSecret(o.GetName()) {
 				continue
 			}
 			for _, ref := range o.GetOwnerReferences() {
-				if kind == "Lease" && ref.Kind == "Exporter" {
+				if kind == kindLease && ref.Kind == kindExporter {
 					continue
 				}
 				owner := r.items.find(ref.Kind, ref.Name)
@@ -238,12 +238,12 @@ func (r *run) resources(ctx context.Context) error {
 	if err := r.verifyTrust(ctx); err != nil {
 		return err
 	}
-	for _, kind := range []string{"Client", "Exporter", "ExporterAccessPolicy", "Secret", "Lease"} {
+	for _, kind := range []string{kindClient, kindExporter, kindExporterAccessPolicy, kindSecret, kindLease} {
 		if err := r.stopped(ctx); err != nil {
 			return err
 		}
 		objects := r.items[kind]
-		if kind == "Secret" {
+		if kind == kindSecret {
 			objects = nil
 			for _, s := range r.items[kind] {
 				if r.credential(s) {
@@ -251,7 +251,7 @@ func (r *run) resources(ctx context.Context) error {
 				}
 			}
 		}
-		label := map[string]string{"Client": "Clients", "Exporter": "Exporters", "ExporterAccessPolicy": "Access policies", "Secret": "Credential secrets", "Lease": "Leases"}[kind]
+		label := map[string]string{kindClient: "Clients", kindExporter: "Exporters", kindExporterAccessPolicy: "Access policies", kindSecret: "Credential secrets", kindLease: "Leases"}[kind]
 		if r.Verbose {
 			r.section(label)
 		}
@@ -265,7 +265,7 @@ func (r *run) resources(ctx context.Context) error {
 				break
 			}
 			group.Go(func() error {
-				if err := r.put(work, o, kind != "Secret" && kind != "ExporterAccessPolicy"); err != nil {
+				if err := r.put(work, o, kind != kindSecret && kind != kindExporterAccessPolicy); err != nil {
 					return fmt.Errorf("%s/%s: %w", kind, o.GetName(), err)
 				}
 				mu.Lock()
@@ -293,12 +293,22 @@ func retainedAsLegacy(src, live *object) bool {
 	return err == nil && len(token) > 0 && live.GetAnnotations()[legacyHash] == fmt.Sprintf("%x", sha256.Sum256(token))
 }
 
+func verifyLease(src, live *object, suspended bool) error {
+	if suspended && metav1.GetControllerOf(live) != nil {
+		return fmt.Errorf("unexpected controller owner on Lease/%s", src.GetName())
+	}
+	if start := value(src, "status", "beginTime"); start != "" && start != value(live, "status", "beginTime") {
+		return fmt.Errorf("beginTime changed on Lease/%s", src.GetName())
+	}
+	return nil
+}
+
 // Check the server's stored objects, including /status, before enabling reconciliation.
 func (r *run) verifyResources(ctx context.Context, suspended bool) error {
 	r.log("Verifying restored identities, credentials, ownership and leases")
 	live := inventory{}
 	var rotated, changed int
-	for _, kind := range []string{"Client", "Exporter", "Lease", "ExporterAccessPolicy", "Secret"} {
+	for _, kind := range []string{kindClient, kindExporter, kindLease, kindExporterAccessPolicy, kindSecret} {
 		list, err := r.list(ctx, kind)
 		if err != nil {
 			return err
@@ -307,7 +317,7 @@ func (r *run) verifyResources(ctx context.Context, suspended bool) error {
 			live[kind] = append(live[kind], &list[i])
 		}
 		for _, src := range r.items[kind] {
-			if kind == "Secret" && !r.credential(src) {
+			if kind == kindSecret && !r.credential(src) {
 				continue
 			}
 			name := src.GetName()
@@ -316,11 +326,11 @@ func (r *run) verifyResources(ctx context.Context, suspended bool) error {
 				return fmt.Errorf("missing restored %s/%s", kind, name)
 			}
 			switch kind {
-			case "Client", "Exporter":
+			case kindClient, kindExporter:
 				if o.GetAnnotations()[migrated] != clean(src).GetAnnotations()[migrated] {
 					return fmt.Errorf("migration identity changed on %s/%s", kind, name)
 				}
-			case "Secret":
+			case kindSecret:
 				if !reflect.DeepEqual(o.Object["data"], src.Object["data"]) {
 					if !suspended && retainedAsLegacy(src, o) {
 						rotated++
@@ -329,22 +339,19 @@ func (r *run) verifyResources(ctx context.Context, suspended bool) error {
 					}
 				}
 				for _, ref := range src.GetOwnerReferences() {
-					if ref.Kind == "Client" || ref.Kind == "Exporter" {
+					if ref.Kind == kindClient || ref.Kind == kindExporter {
 						owner := live.find(ref.Kind, ref.Name)
 						if owner == nil || !metav1.IsControlledBy(o, owner) {
 							return fmt.Errorf("wrong owner on Secret/%s", name)
 						}
 					}
 				}
-			case "Lease":
-				if suspended && metav1.GetControllerOf(o) != nil {
-					return fmt.Errorf("unexpected controller owner on Lease/%s", name)
-				}
-				if start := value(src, "status", "beginTime"); start != "" && start != value(o, "status", "beginTime") {
-					return fmt.Errorf("beginTime changed on Lease/%s", name)
+			case kindLease:
+				if err := verifyLease(src, o, suspended); err != nil {
+					return err
 				}
 			}
-			if suspended && (kind == "Client" || kind == "Exporter" || kind == "Lease") && !reflect.DeepEqual(o.Object["status"], src.Object["status"]) {
+			if suspended && (kind == kindClient || kind == kindExporter || kind == kindLease) && !reflect.DeepEqual(o.Object["status"], src.Object["status"]) {
 				return fmt.Errorf("status differs from backup for %s/%s", kind, name)
 			}
 		}
@@ -376,7 +383,7 @@ func (r *run) checkGitOps(ctx context.Context, js *object) error {
 			m, _ := item.(map[string]any)
 			kind, _ := m["kind"].(string)
 			name, _ := m["name"].(string)
-			if m["namespace"] == r.Namespace && (r.items.find(kind, name) != nil || kind == "Jumpstarter") {
+			if m["namespace"] == r.Namespace && (r.items.find(kind, name) != nil || kind == kindJumpstarter) {
 				matches = true
 			}
 		}

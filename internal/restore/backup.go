@@ -21,15 +21,28 @@ import (
 
 type object = unstructured.Unstructured
 
+const (
+	jumpstarterAPI           = "jumpstarter.dev/v1alpha1"
+	certManagerAPI           = "cert-manager.io/v1"
+	kindJumpstarter          = "Jumpstarter"
+	kindIssuer               = "Issuer"
+	kindCertificate          = "Certificate"
+	kindClient               = "Client"
+	kindExporter             = "Exporter"
+	kindExporterAccessPolicy = "ExporterAccessPolicy"
+	kindLease                = "Lease"
+	kindSecret               = "Secret"
+)
+
 var files = []struct{ file, api, kind string }{
-	{"jumpstarter", "operator.jumpstarter.dev/v1alpha1", "Jumpstarter"},
-	{"issuers", "cert-manager.io/v1", "Issuer"},
-	{"certificates", "cert-manager.io/v1", "Certificate"},
-	{"clients", "jumpstarter.dev/v1alpha1", "Client"},
-	{"exporters", "jumpstarter.dev/v1alpha1", "Exporter"},
-	{"exporteraccesspolicies", "jumpstarter.dev/v1alpha1", "ExporterAccessPolicy"},
-	{"leases", "jumpstarter.dev/v1alpha1", "Lease"},
-	{"secrets", "v1", "Secret"},
+	{"jumpstarter", "operator.jumpstarter.dev/v1alpha1", kindJumpstarter},
+	{"issuers", certManagerAPI, kindIssuer},
+	{"certificates", certManagerAPI, kindCertificate},
+	{"clients", jumpstarterAPI, kindClient},
+	{"exporters", jumpstarterAPI, kindExporter},
+	{"exporteraccesspolicies", jumpstarterAPI, kindExporterAccessPolicy},
+	{"leases", jumpstarterAPI, kindLease},
+	{"secrets", "v1", kindSecret},
 }
 
 // Keep plaintext in memory unless the administrator explicitly requests extraction.
@@ -70,7 +83,7 @@ func unpack(r io.Reader) (Backup, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer z.Close()
+	defer func() { _ = z.Close() }()
 	limited := &io.LimitedReader{R: z, N: maxSize}
 	tr := tar.NewReader(limited)
 	b := Backup{}
@@ -131,7 +144,7 @@ func (b Backup) Extract(dir string) error {
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	for name, data := range b {
 		if err := root.MkdirAll(filepath.Dir(name), 0700); err != nil {
 			return err
@@ -185,8 +198,8 @@ func (b Backup) decode(ns string) (inventory, string, error) {
 		if !ok || len(bytes.TrimSpace(data)) == 0 {
 			return nil, "", fmt.Errorf("missing or empty %s", path)
 		}
-		fmt.Fprintf(hash, "%s:%d:", f.file, len(data))
-		hash.Write(data)
+		_, _ = fmt.Fprintf(hash, "%s:%d:", f.file, len(data))
+		_, _ = hash.Write(data)
 		var list unstructured.UnstructuredList
 		if err := yaml.Unmarshal(data, &list); err != nil || !strings.HasSuffix(list.GetKind(), "List") {
 			return nil, "", fmt.Errorf("invalid Kubernetes list in %s", path)
@@ -200,7 +213,7 @@ func (b Backup) decode(ns string) (inventory, string, error) {
 			i[f.kind] = append(i[f.kind], o)
 		}
 	}
-	if len(i["Jumpstarter"]) != 1 {
+	if len(i[kindJumpstarter]) != 1 {
 		return nil, "", fmt.Errorf("expected one Jumpstarter in %s", ns)
 	}
 	return i, fmt.Sprintf("%x", hash.Sum(nil)), nil

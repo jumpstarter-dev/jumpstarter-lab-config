@@ -20,6 +20,11 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+const (
+	PhaseAll     = "all"
+	phasePrepare = "prepare"
+)
+
 type State struct {
 	Context      string `json:"context"`
 	Server       string `json:"server"`
@@ -52,7 +57,7 @@ type run struct {
 }
 
 func (r *run) section(title string) {
-	fmt.Fprintf(r.out, "  %s\n", title)
+	_, _ = fmt.Fprintf(r.out, "  %s\n", title)
 }
 
 func (r *run) log(format string, args ...any) {
@@ -62,10 +67,10 @@ func (r *run) log(format string, args ...any) {
 	r.logMu.Lock()
 	defer r.logMu.Unlock()
 	if r.barActive {
-		fmt.Fprintln(r.out)
+		_, _ = fmt.Fprintln(r.out)
 		r.barActive = false
 	}
-	fmt.Fprintf(r.out, "    "+format+"\n", args...)
+	_, _ = fmt.Fprintf(r.out, "    "+format+"\n", args...)
 }
 
 func (r *run) progress(label string, done, total int) {
@@ -81,10 +86,11 @@ func (r *run) progress(label string, done, total int) {
 	}
 	const width = 20
 	filled := width * done / total
-	fmt.Fprintf(r.out, "\r    %-19s [%s%s] %3d%%  %d/%d", label, strings.Repeat("=", filled), strings.Repeat(" ", width-filled), 100*done/total, done, total)
+	_, _ = fmt.Fprintf(r.out, "\r    %-19s [%s%s] %3d%%  %d/%d", label,
+		strings.Repeat("=", filled), strings.Repeat(" ", width-filled), 100*done/total, done, total)
 	r.barActive = done < total
 	if !r.barActive {
-		fmt.Fprintln(r.out)
+		_, _ = fmt.Fprintln(r.out)
 	}
 }
 
@@ -110,7 +116,7 @@ func (r *run) save() error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer func() { _ = os.Remove(f.Name()) }()
 	_, err = f.Write(data)
 	if err == nil {
 		err = f.Sync()
@@ -146,14 +152,21 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 	if err != nil {
 		return err
 	}
-	r := &run{Options: opts, c: c, items: items, out: out, name: items["Jumpstarter"][0].GetName()}
-	fmt.Fprintf(out, "Target: %s/%s\n", r.Context, r.Namespace)
+	r := &run{Options: opts, c: c, items: items, out: out, name: items[kindJumpstarter][0].GetName()}
+	_, _ = fmt.Fprintf(out, "Target: %s/%s\n", r.Context, r.Namespace)
 	r.section("🔍 Preflight")
 	defer func() {
 		if r.barActive {
-			fmt.Fprintln(out)
+			_, _ = fmt.Fprintln(out)
 		}
 	}()
+	if err := r.preflight(ctx, digest); err != nil {
+		return err
+	}
+	return r.runPhases(ctx)
+}
+
+func (r *run) preflight(ctx context.Context, digest string) error {
 	if r.Verbose {
 		r.log("Checking backup relationships, credentials and CA")
 	}
@@ -168,20 +181,20 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 		return fmt.Errorf("backup contents or target namespace changed since checkpoint")
 	}
 	r.NamespaceUID, r.Digest = string(ns.GetUID()), digest
-	all, err := r.list(ctx, "Jumpstarter")
+	all, err := r.list(ctx, kindJumpstarter)
 	if err != nil {
 		return err
 	}
 	if len(all) > 1 || len(all) == 1 && all[0].GetName() != r.name {
 		return fmt.Errorf("conflicting Jumpstarter in %s", r.Namespace)
 	}
-	js := items["Jumpstarter"][0]
+	js := r.items[kindJumpstarter][0]
 	if len(all) == 1 {
 		js = &all[0]
 		if js.GetDeletionTimestamp() != nil {
 			return fmt.Errorf("target Jumpstarter is terminating")
 		}
-	} else if r.Resume && (r.Existed || r.Next != "prepare") {
+	} else if r.Resume && (r.Existed || r.Next != phasePrepare) {
 		return fmt.Errorf("target Jumpstarter disappeared")
 	} else {
 		js = clean(js)
@@ -190,13 +203,14 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 	if !r.Resume {
 		r.Existed = len(all) == 1
 		r.Controller, r.Routers = replicas(js, "controller", 1), replicas(js, "routers", 3)
-		r.Next = "prepare"
+		r.Next = phasePrepare
 	}
 	if enabled, _, _ := unstructured.NestedBool(js.Object, "spec", "certManager", "enabled"); !enabled || value(js, "spec", "certManager", "server", "issuerRef", "name") != "" {
 		return fmt.Errorf("restore requires operator-managed self-signed CA")
 	}
 	r.log("Jumpstarter/%s: controller=%d routers=%d", r.name, r.Controller, r.Routers)
-	r.log("Backup: %d clients, %d exporters, %d policies, %d leases", len(items["Client"]), len(items["Exporter"]), len(items["ExporterAccessPolicy"]), len(items["Lease"]))
+	r.log("Backup: %d clients, %d exporters, %d policies, %d leases",
+		len(r.items[kindClient]), len(r.items[kindExporter]), len(r.items[kindExporterAccessPolicy]), len(r.items[kindLease]))
 	if r.Verbose {
 		r.log("Checking Argo CD sync, operator ownership and CA configuration")
 	}
@@ -212,10 +226,14 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 	}
 	for _, dep := range deps {
 		if (dep.GetName() == r.name+"-controller" || strings.HasPrefix(dep.GetName(), r.name+"-router-")) && !metav1.IsControlledBy(&dep, js) {
-			return fmt.Errorf("Deployment/%s is not managed by the target Jumpstarter", dep.GetName())
+			return fmt.Errorf("deployment %s is not managed by the target Jumpstarter", dep.GetName())
 		}
 	}
-	phases := []string{"prepare", "resources", "resume", "done"}
+	return nil
+}
+
+func (r *run) runPhases(ctx context.Context) error {
+	phases := []string{phasePrepare, "resources", "resume", "done"}
 	steps := []struct {
 		description string
 		execute     func(context.Context) error
@@ -225,7 +243,7 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 		{"Resume services and verify restored state", r.resume},
 	}
 	start := slices.Index(phases, r.Next)
-	if start < 0 || (r.Phase != "all" && r.Phase != r.Next) {
+	if start < 0 || (r.Phase != PhaseAll && r.Phase != r.Next) {
 		return fmt.Errorf("expected phase %s, got %s", r.Next, r.Phase)
 	}
 	if start == len(steps) {
@@ -236,7 +254,7 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 		r.section("📄 Dry run")
 		for idx := start; idx < len(steps); idx++ {
 			r.log("[%d/%d] %s", idx+1, len(steps), steps[idx].description)
-			if r.Phase != "all" {
+			if r.Phase != PhaseAll {
 				break
 			}
 		}
@@ -253,7 +271,7 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 	}
 	r.log("Checkpoint: %s", r.StateFile)
 	for idx := start; idx < len(steps); idx++ {
-		fmt.Fprintf(out, "\n🔄 [%d/%d] %s\n", idx+1, len(steps), steps[idx].description)
+		_, _ = fmt.Fprintf(r.out, "\n🔄 [%d/%d] %s\n", idx+1, len(steps), steps[idx].description)
 		if err := steps[idx].execute(ctx); err != nil {
 			return fmt.Errorf("%s failed; checkpoint %s: %w", r.Next, r.StateFile, err)
 		}
@@ -261,14 +279,14 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 		if err := r.save(); err != nil {
 			return err
 		}
-		if r.Phase != "all" {
+		if r.Phase != PhaseAll {
 			break
 		}
 	}
 	if r.Next == "done" {
-		fmt.Fprintln(out, "\n✅ Restore complete")
+		_, _ = fmt.Fprintln(r.out, "\n✅ Restore complete")
 	} else {
-		fmt.Fprintf(out, "\n⏸️  Next phase: %s. Continue with --resume %s\n", r.Next, r.StateFile)
+		_, _ = fmt.Fprintf(r.out, "\n⏸️  Next phase: %s. Continue with --resume %s\n", r.Next, r.StateFile)
 	}
 	return nil
 }
@@ -284,9 +302,9 @@ func (r *run) scale(ctx context.Context, controller, routers int64) error {
 	if r.Verbose {
 		r.log("Setting Jumpstarter/%s replicas: controller=%d routers=%d", r.name, controller, routers)
 	}
-	js, err := r.get(ctx, "Jumpstarter", r.name)
-	if apierrors.IsNotFound(err) && !r.Existed && r.Next == "prepare" {
-		js = clean(r.items["Jumpstarter"][0])
+	js, err := r.get(ctx, kindJumpstarter, r.name)
+	if apierrors.IsNotFound(err) && !r.Existed && r.Next == phasePrepare {
+		js = clean(r.items[kindJumpstarter][0])
 		if err := setReplicas(js, 0, 0); err != nil {
 			return err
 		}
@@ -325,7 +343,7 @@ func (r *run) until(ctx context.Context, what string, check func(context.Context
 }
 
 func (r *run) quiet(ctx context.Context) (bool, error) {
-	js, err := r.get(ctx, "Jumpstarter", r.name)
+	js, err := r.get(ctx, kindJumpstarter, r.name)
 	if err != nil {
 		return false, err
 	}
@@ -423,7 +441,7 @@ func (r *run) reconciled(ctx context.Context) error {
 	if r.Verbose {
 		r.log("Checking status.endpoint against Deployment/%s GRPC_ENDPOINT: %s", d.GetName(), endpoint)
 	}
-	for _, kind := range []string{"Client", "Exporter"} {
+	for _, kind := range []string{kindClient, kindExporter} {
 		previous := map[string]int{}
 		for _, src := range r.items[kind] {
 			if old := value(src, "status", "endpoint"); old != endpoint {
@@ -438,10 +456,10 @@ func (r *run) reconciled(ctx context.Context) error {
 		}
 	}
 	last := -1
-	total := len(r.items["Client"]) + len(r.items["Exporter"])
+	total := len(r.items[kindClient]) + len(r.items[kindExporter])
 	return r.until(ctx, "client and exporter reconciliation to "+endpoint, func(ctx context.Context) (bool, error) {
 		matched := 0
-		for _, kind := range []string{"Client", "Exporter"} {
+		for _, kind := range []string{kindClient, kindExporter} {
 			items, err := r.list(ctx, kind)
 			if err != nil {
 				return false, err
@@ -469,7 +487,7 @@ func (r *run) resume(ctx context.Context) error {
 	if err := r.verifyTrust(ctx); err != nil {
 		return err
 	}
-	js, err := r.get(ctx, "Jumpstarter", r.name)
+	js, err := r.get(ctx, kindJumpstarter, r.name)
 	if err != nil {
 		return err
 	}

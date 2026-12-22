@@ -15,8 +15,10 @@ import (
 )
 
 func confirmRestore(cmd *cobra.Command, target restore.State) error {
-	fmt.Fprintf(cmd.OutOrStdout(), "\nContext:   %s\nServer:    %s\nNamespace: %s\nType the context name to confirm restore: ",
-		target.Context, target.Server, target.Namespace)
+	const prompt = "\nContext:   %s\nServer:    %s\nNamespace: %s\nType the context name to confirm restore: "
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), prompt, target.Context, target.Server, target.Namespace); err != nil {
+		return fmt.Errorf("restore cancelled: could not display confirmation: %w", err)
+	}
 	line, err := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
 	if err != nil {
 		return fmt.Errorf("restore cancelled: could not read confirmation: %w", err)
@@ -55,7 +57,7 @@ func init() {
 					return err
 				}
 			}
-			if extract != "" && (o.DryRun || o.Phase != "all") {
+			if extract != "" && (o.DryRun || o.Phase != restore.PhaseAll) {
 				return fmt.Errorf("--extract-only cannot be combined with --phase or --dry-run")
 			}
 			out := cmd.OutOrStdout()
@@ -63,7 +65,7 @@ func init() {
 				width, _, err := term.GetSize(int(f.Fd()))
 				o.Progress = err == nil && width >= 68
 			}
-			fmt.Fprintf(out, "Reading backup %s\n", o.Path)
+			_, _ = fmt.Fprintf(out, "Reading backup %s\n", o.Path)
 			b, err := restore.Open(cmd.Context(), o.Path, key)
 			if err != nil {
 				return err
@@ -72,13 +74,16 @@ func init() {
 				if err := b.Extract(extract); err != nil {
 					return err
 				}
-				fmt.Fprintf(out, "Extracted %d files to %s\n", len(b), extract)
+				_, _ = fmt.Fprintf(out, "Extracted %d files to %s\n", len(b), extract)
 				return nil
 			}
 			if o.Context == "" || o.Namespace == "" {
 				return fmt.Errorf("--context and --namespace are required")
 			}
-			cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{CurrentContext: o.Context}).ClientConfig()
+			cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+				clientcmd.NewDefaultClientConfigLoadingRules(),
+				&clientcmd.ConfigOverrides{CurrentContext: o.Context},
+			).ClientConfig()
 			if err != nil {
 				return err
 			}
@@ -102,7 +107,7 @@ func init() {
 	f.StringVarP(&o.Namespace, "namespace", "n", "", "Backup and target namespace")
 	f.StringVar(&o.StateFile, "state-file", "restore-state.yaml", "New checkpoint file")
 	f.StringVar(&resume, "resume", "", "Continue from a checkpoint file")
-	f.StringVar(&o.Phase, "phase", "all", "all, prepare, resources or resume")
+	f.StringVar(&o.Phase, "phase", restore.PhaseAll, "all, prepare, resources or resume")
 	f.BoolVar(&o.DryRun, "dry-run", false, "Validate backup and target without writing")
 	f.BoolVarP(&o.Verbose, "verbose", "v", false, "Show individual resource operations instead of progress bars")
 	rootCmd.AddCommand(cmd)

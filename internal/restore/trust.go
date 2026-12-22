@@ -36,24 +36,24 @@ func pair(s *object) (*x509.Certificate, error) {
 
 func (r *run) validateTrust() error {
 	for _, name := range signing {
-		s := r.items.find("Secret", name)
+		s := r.items.find(kindSecret, name)
 		if s == nil || value(s, "data", "key") == "" {
 			return fmt.Errorf("missing signing Secret/%s", name)
 		}
 	}
 	name := r.name + "-ca"
-	s := r.items.find("Secret", name)
-	if s == nil || r.items.find("Certificate", name) == nil || r.items.find("Issuer", name+"-issuer") == nil ||
-		r.items.find("Issuer", r.name+"-selfsigned-issuer") == nil {
+	s := r.items.find(kindSecret, name)
+	if s == nil || r.items.find(kindCertificate, name) == nil || r.items.find(kindIssuer, name+"-issuer") == nil ||
+		r.items.find(kindIssuer, r.name+"-selfsigned-issuer") == nil {
 		return fmt.Errorf("missing CA resources for %s", r.name)
 	}
 	ca, err := pair(s)
 	if err != nil {
 		return err
 	}
-	cert := r.items.find("Certificate", name)
+	cert := r.items.find(kindCertificate, name)
 	if value(cert, "spec", "secretName") != name || value(cert, "spec", "issuerRef", "name") != r.name+"-selfsigned-issuer" ||
-		value(r.items.find("Issuer", name+"-issuer"), "spec", "ca", "secretName") != name {
+		value(r.items.find(kindIssuer, name+"-issuer"), "spec", "ca", "secretName") != name {
 		return fmt.Errorf("inconsistent CA certificate or issuer references")
 	}
 	renew, err := time.ParseDuration(value(cert, "spec", "renewBefore"))
@@ -67,7 +67,7 @@ func (r *run) validateTrust() error {
 }
 
 func (r *run) checkTarget(ctx context.Context, js *object) error {
-	for _, kind := range []string{"Certificate", "Issuer"} {
+	for _, kind := range []string{kindCertificate, kindIssuer} {
 		for _, o := range r.items[kind] {
 			if o.GetName() != r.name+"-ca" && o.GetName() != r.name+"-ca-issuer" && o.GetName() != r.name+"-selfsigned-issuer" {
 				continue
@@ -115,20 +115,20 @@ func (r *run) restoreTrust(ctx context.Context) error {
 	r.log("Checking Certificate/%s and its issuer", name)
 	if err := r.until(ctx, "operator CA", func(ctx context.Context) (bool, error) {
 		var err error
-		cert, err = r.get(ctx, "Certificate", name)
+		cert, err = r.get(ctx, kindCertificate, name)
 		return err == nil && condition(cert, "Ready") && !condition(cert, "Issuing"), client.IgnoreNotFound(err)
 	}); err != nil {
 		return err
 	}
-	js, err := r.get(ctx, "Jumpstarter", r.name)
+	js, err := r.get(ctx, kindJumpstarter, r.name)
 	if err != nil {
 		return err
 	}
 	if err := r.checkTarget(ctx, js); err != nil {
 		return err
 	}
-	src := r.items.find("Secret", name)
-	current, err := r.get(ctx, "Secret", name)
+	src := r.items.find(kindSecret, name)
+	current, err := r.get(ctx, kindSecret, name)
 	if err != nil {
 		return err
 	}
@@ -153,12 +153,12 @@ func (r *run) restoreTrust(ctx context.Context) error {
 		}
 	}
 	for _, n := range append([]string{name}, signing...) {
-		if err := r.put(ctx, r.items.find("Secret", n), false); err != nil {
+		if err := r.put(ctx, r.items.find(kindSecret, n), false); err != nil {
 			return fmt.Errorf("%s: %w", n, err)
 		}
 	}
 	if err := r.until(ctx, "restored CA issuer", func(ctx context.Context) (bool, error) {
-		i, err := r.get(ctx, "Issuer", name+"-issuer")
+		i, err := r.get(ctx, kindIssuer, name+"-issuer")
 		return err == nil && condition(i, "Ready"), client.IgnoreNotFound(err)
 	}); err != nil {
 		return err
@@ -171,14 +171,14 @@ func (r *run) restoreTrust(ctx context.Context) error {
 }
 
 func (r *run) leaves(ctx context.Context, reissue bool) error {
-	ca, _ := pair(r.items.find("Secret", r.name+"-ca"))
+	ca, _ := pair(r.items.find(kindSecret, r.name+"-ca"))
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
-	js, err := r.get(ctx, "Jumpstarter", r.name)
+	js, err := r.get(ctx, kindJumpstarter, r.name)
 	if err != nil {
 		return err
 	}
-	certs, err := r.list(ctx, "Certificate")
+	certs, err := r.list(ctx, kindCertificate)
 	if err != nil {
 		return err
 	}
@@ -209,7 +209,7 @@ func (r *run) leaves(ctx context.Context, reissue bool) error {
 			return true
 		}
 		if reissue {
-			s, err := r.get(ctx, "Secret", name)
+			s, err := r.get(ctx, kindSecret, name)
 			if client.IgnoreNotFound(err) != nil {
 				return err
 			}
@@ -224,11 +224,11 @@ func (r *run) leaves(ctx context.Context, reissue bool) error {
 			}
 		}
 		if err := r.until(ctx, "valid chain for "+name, func(ctx context.Context) (bool, error) {
-			s, err := r.get(ctx, "Secret", name)
+			s, err := r.get(ctx, kindSecret, name)
 			if err != nil {
 				return false, client.IgnoreNotFound(err)
 			}
-			c, err := r.get(ctx, "Certificate", name)
+			c, err := r.get(ctx, kindCertificate, name)
 			return err == nil && condition(c, "Ready") && valid(s), err
 		}); err != nil {
 			return err
@@ -252,7 +252,7 @@ func (r *run) verifyTrust(ctx context.Context) error {
 	if r.Verbose {
 		r.log("Verifying signing Secrets, TLS chains and published CA bundle")
 	}
-	for _, obj := range [][2]string{{"Issuer", r.name + "-selfsigned-issuer"}, {"Certificate", r.name + "-ca"}, {"Issuer", r.name + "-ca-issuer"}} {
+	for _, obj := range [][2]string{{kindIssuer, r.name + "-selfsigned-issuer"}, {kindCertificate, r.name + "-ca"}, {kindIssuer, r.name + "-ca-issuer"}} {
 		if err := r.until(ctx, obj[1]+" readiness", func(ctx context.Context) (bool, error) {
 			current, err := r.get(ctx, obj[0], obj[1])
 			return err == nil && condition(current, "Ready") && !condition(current, "Issuing"), client.IgnoreNotFound(err)
@@ -261,18 +261,18 @@ func (r *run) verifyTrust(ctx context.Context) error {
 		}
 	}
 	for _, name := range append([]string{r.name + "-ca"}, signing...) {
-		o, err := r.get(ctx, "Secret", name)
+		o, err := r.get(ctx, kindSecret, name)
 		if err != nil {
 			return err
 		}
-		if !reflect.DeepEqual(o.Object["data"], r.items.find("Secret", name).Object["data"]) {
+		if !reflect.DeepEqual(o.Object["data"], r.items.find(kindSecret, name).Object["data"]) {
 			return fmt.Errorf("restored Secret/%s changed", name)
 		}
 	}
 	if err := r.leaves(ctx, false); err != nil {
 		return err
 	}
-	ca, _ := pair(r.items.find("Secret", r.name+"-ca"))
+	ca, _ := pair(r.items.find(kindSecret, r.name+"-ca"))
 	return r.until(ctx, "published CA bundle", func(ctx context.Context) (bool, error) {
 		cm, err := r.get(ctx, "ConfigMap", "jumpstarter-service-ca-cert")
 		if err != nil {
