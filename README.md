@@ -463,17 +463,18 @@ The sidekick drains its exporters itself. `apply` puts two files into the
 `/etc/flightctl/hooks.d/beforerebooting/50-jumpstarter-drain.yaml`, that runs it.
 Once the agent has staged a new OS image, and before it reboots into it, the hook
 sends `SIGHUP` to every running exporter that has a config in
-`/etc/jumpstarter/exporters`, and sends it again every few seconds until the
-exporter exits. An idle exporter exits at once. A leased exporter exits once its
-lease and its `afterLease` hook are done. A drop-in in `/run` keeps systemd from
-restarting the exporters that exited, so the reboot ends the drain and the exporters
-start on the new image. Exporters that were stopped before the drain stay as they
-are.
+`/etc/jumpstarter/exporters`, once the exporter has been up for a minute. An idle
+exporter exits at once. A leased exporter exits once its lease and its `afterLease`
+hook are done. A drop-in in `/run` keeps systemd from restarting the exporters that
+exited, so the reboot ends the drain and the exporters start on the new image.
+Exporters that were stopped before the drain stay as they are.
 
 The drain reaches the exporters whose files are on the host, including unmanaged
 ones. While the device is to reboot into a new image, `apply --prune` keeps the
 files of the exporters that it would prune, so that the drain reaches them too, and
-prunes them once the device runs the new image.
+prunes them once the device runs the new image. `apply` can only tell for an image
+pinned by digest, as `manageBootc` requires. If something else puts an image with
+only a tag into the device spec, wait for the reboot before you prune.
 
 Flight Control gives every hook a time limit, and the agent does nothing else while
 a hook runs: it neither reports status nor takes a new spec.
@@ -494,11 +495,15 @@ minutes after `drainTimeout`, for a drain that the agent killed, and one ten
 minutes after a drain that succeeded, for an agent that does not reboot after all.
 The reboot removes them.
 
-The drain only covers reboots that Flight Control performs for an OS update. A
-reboot or `bootc upgrade` started on the host does not drain it. An exporter with
-an `afterLease` hook reports itself available after the hook, before it exits, so
-the controller can still assign it a lease in that moment; the reboot ends that
-lease.
+The drain only covers reboots that Flight Control performs for an OS update,
+including a rollback to the previous image. A reboot or `bootc upgrade` started on
+the host does not drain it.
+
+Two limits come from the exporter itself. It passes `SIGHUP` on to the processes that
+its drivers run, so a lease that is active when the drain starts can lose one, such as
+a QEMU virtual machine; processes that start later are safe. And when a client ends its
+session, the exporter can report itself available before it exits, so the controller can
+still assign it a lease in that moment, which the exporter's exit ends.
 
 Before the drain moved to the sidekicks, `apply` drained them by disabling their
 Exporter objects, marked with the `jumpstarter.dev/bootc-drain` annotation. The
