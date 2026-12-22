@@ -103,7 +103,7 @@ func (r *run) deleteExact(ctx context.Context, o *object) error {
 	if err := r.c.Delete(ctx, o, client.Preconditions{UID: &uid, ResourceVersion: &rv}); client.IgnoreNotFound(err) != nil {
 		return err
 	}
-	return until(ctx, "deletion of "+o.GetName(), func(ctx context.Context) (bool, error) {
+	return r.until(ctx, "deletion of "+o.GetName(), func(ctx context.Context) (bool, error) {
 		current, err := r.get(ctx, o.GetKind(), o.GetName())
 		return apierrors.IsNotFound(err) || current.GetUID() != uid, client.IgnoreNotFound(err)
 	})
@@ -112,7 +112,8 @@ func (r *run) deleteExact(ctx context.Context, o *object) error {
 func (r *run) restoreTrust(ctx context.Context) error {
 	name := r.name + "-ca"
 	var cert *object
-	if err := until(ctx, "operator CA", func(ctx context.Context) (bool, error) {
+	r.log("🔍", "Checking Certificate/%s and its issuer", name)
+	if err := r.until(ctx, "operator CA", func(ctx context.Context) (bool, error) {
 		var err error
 		cert, err = r.get(ctx, "Certificate", name)
 		return err == nil && condition(cert, "Ready") && !condition(cert, "Issuing"), client.IgnoreNotFound(err)
@@ -145,6 +146,7 @@ func (r *run) restoreTrust(ctx context.Context) error {
 			if !condition(&req, "Ready") {
 				return fmt.Errorf("CA issuance in progress: %s", req.GetName())
 			}
+			r.log("🗑️ ", "Removing completed CA CertificateRequest/%s", req.GetName())
 			if err := r.deleteExact(ctx, &req); err != nil {
 				return err
 			}
@@ -155,7 +157,7 @@ func (r *run) restoreTrust(ctx context.Context) error {
 			return fmt.Errorf("%s: %w", n, err)
 		}
 	}
-	if err := until(ctx, "restored CA issuer", func(ctx context.Context) (bool, error) {
+	if err := r.until(ctx, "restored CA issuer", func(ctx context.Context) (bool, error) {
 		i, err := r.get(ctx, "Issuer", name+"-issuer")
 		return err == nil && condition(i, "Ready"), client.IgnoreNotFound(err)
 	}); err != nil {
@@ -214,13 +216,13 @@ func (r *run) leaves(ctx context.Context, reissue bool) error {
 				if s.GetAnnotations()["cert-manager.io/certificate-name"] != name || value(s, "type") != "kubernetes.io/tls" {
 					return fmt.Errorf("refusing to replace unmanaged TLS Secret/%s", name)
 				}
-				fmt.Fprintf(r.out, "Reissuing %s\n", name)
+				r.log("🔄", "Reissuing Certificate/%s", name)
 				if err := r.deleteExact(ctx, s); err != nil {
 					return err
 				}
 			}
 		}
-		if err := until(ctx, "valid chain for "+name, func(ctx context.Context) (bool, error) {
+		if err := r.until(ctx, "valid chain for "+name, func(ctx context.Context) (bool, error) {
 			s, err := r.get(ctx, "Secret", name)
 			if err != nil {
 				return false, client.IgnoreNotFound(err)
@@ -229,6 +231,9 @@ func (r *run) leaves(ctx context.Context, reissue bool) error {
 			return err == nil && condition(c, "Ready") && valid(s), err
 		}); err != nil {
 			return err
+		}
+		if reissue {
+			r.log("✅", "Verified Certificate/%s against the restored CA and target DNS names", name)
 		}
 	}
 	if !seen[r.name+"-controller-tls"] {
@@ -243,8 +248,9 @@ func (r *run) leaves(ctx context.Context, reissue bool) error {
 }
 
 func (r *run) verifyTrust(ctx context.Context) error {
+	r.log("🔍", "Verifying signing Secrets, TLS chains and published CA bundle")
 	for _, obj := range [][2]string{{"Issuer", r.name + "-selfsigned-issuer"}, {"Certificate", r.name + "-ca"}, {"Issuer", r.name + "-ca-issuer"}} {
-		if err := until(ctx, obj[1]+" readiness", func(ctx context.Context) (bool, error) {
+		if err := r.until(ctx, obj[1]+" readiness", func(ctx context.Context) (bool, error) {
 			current, err := r.get(ctx, obj[0], obj[1])
 			return err == nil && condition(current, "Ready") && !condition(current, "Issuing"), client.IgnoreNotFound(err)
 		}); err != nil {
@@ -264,7 +270,7 @@ func (r *run) verifyTrust(ctx context.Context) error {
 		return err
 	}
 	ca, _ := pair(r.items.find("Secret", r.name+"-ca"))
-	return until(ctx, "published CA bundle", func(ctx context.Context) (bool, error) {
+	return r.until(ctx, "published CA bundle", func(ctx context.Context) (bool, error) {
 		cm, err := r.get(ctx, "ConfigMap", "jumpstarter-service-ca-cert")
 		if err != nil {
 			return false, client.IgnoreNotFound(err)

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -43,7 +44,17 @@ type run struct {
 	c     client.Client
 	items inventory
 	out   io.Writer
+	logMu sync.Mutex
 	name  string
+}
+
+func (r *run) log(icon, format string, args ...any) {
+	if r.out == nil {
+		return
+	}
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
+	fmt.Fprintf(r.out, "%s [%s/%s] %s\n", icon, r.Context, r.Namespace, fmt.Sprintf(format, args...))
 }
 
 func ReadState(path string) (State, error) {
@@ -105,6 +116,7 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 		return err
 	}
 	r := &run{Options: opts, c: c, items: items, out: out, name: items["Jumpstarter"][0].GetName()}
+	r.log("🔍", "Checking backup relationships, credentials and CA")
 	if err := r.validate(); err != nil {
 		return err
 	}
@@ -133,7 +145,7 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 		return fmt.Errorf("target Jumpstarter disappeared")
 	} else {
 		js = clean(js)
-		fmt.Fprintf(out, "Will create Jumpstarter/%s using backup baseDomain %q\n", r.name, value(js, "spec", "baseDomain"))
+		r.log("➕", "Would create Jumpstarter/%s using backup baseDomain %q", r.name, value(js, "spec", "baseDomain"))
 	}
 	if !r.Resume {
 		r.Existed = len(all) == 1
@@ -143,8 +155,9 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 	if enabled, _, _ := unstructured.NestedBool(js.Object, "spec", "certManager", "enabled"); !enabled || value(js, "spec", "certManager", "server", "issuerRef", "name") != "" {
 		return fmt.Errorf("restore requires operator-managed self-signed CA")
 	}
-	fmt.Fprintf(out, "%s/%s: %s, controller=%d routers=%d; %d clients, %d exporters, %d leases\n",
-		r.Context, r.Namespace, r.name, r.Controller, r.Routers, len(items["Client"]), len(items["Exporter"]), len(items["Lease"]))
+	r.log("📋", "Jumpstarter/%s: controller=%d routers=%d", r.name, r.Controller, r.Routers)
+	r.log("📋", "Backup: %d clients, %d exporters, %d policies, %d leases", len(items["Client"]), len(items["Exporter"]), len(items["ExporterAccessPolicy"]), len(items["Lease"]))
+	r.log("🔍", "Checking Argo CD sync, operator ownership and CA configuration")
 	if err := r.checkGitOps(ctx, js); err != nil {
 		return err
 	}
@@ -161,35 +174,54 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 		}
 	}
 	phases := []string{"prepare", "resources", "resume", "done"}
+	steps := []struct {
+		description string
+		execute     func(context.Context) error
+	}{
+		{"Suspend services and restore trust", r.prepare},
+		{"Restore resources and credentials", r.resources},
+		{"Resume services and verify restored state", r.resume},
+	}
 	start := slices.Index(phases, r.Next)
 	if start < 0 || (r.Phase != "all" && r.Phase != r.Next) {
 		return fmt.Errorf("expected phase %s, got %s", r.Next, r.Phase)
 	}
-	if r.DryRun {
-		fmt.Fprintf(out, "Read-only preflight passed. Next: %s; suspend via Jumpstarter, restore trust and resources, resume original counts\n", r.Next)
-		return nil
-	}
-	if start == 3 {
+	if start == len(steps) {
 		return fmt.Errorf("restore already completed")
+	}
+	r.log("✅", "Preflight passed")
+	if r.DryRun {
+		for idx := start; idx < len(steps); idx++ {
+			r.log("📄", "Dry run (%s): %s", phases[idx], steps[idx].description)
+			if r.Phase != "all" {
+				break
+			}
+		}
+		return nil
 	}
 	if err := r.save(); err != nil {
 		return err
 	}
-	steps := []func(context.Context) error{r.prepare, r.resources, r.resume}
+	r.log("💾", "Checkpoint: %s", r.StateFile)
 	for idx := start; idx < len(steps); idx++ {
-		fmt.Fprintf(out, "Phase: %s\n", r.Next)
-		if err := steps[idx](ctx); err != nil {
+		r.log("\n🔄", "Phase %d/%d (%s): %s ===========================\n", idx+1, len(steps), r.Next, steps[idx].description)
+		if err := steps[idx].execute(ctx); err != nil {
 			return fmt.Errorf("%s failed; checkpoint %s: %w", r.Next, r.StateFile, err)
 		}
 		r.Next = phases[idx+1]
 		if err := r.save(); err != nil {
 			return err
 		}
+		r.log("✅", "Phase %s complete", phases[idx])
 		if r.Phase != "all" {
 			break
 		}
 	}
-	fmt.Fprintf(out, "Checkpoint %s: %s\n", r.StateFile, r.Next)
+	if r.Next == "done" {
+		r.log("✅", "Restore complete")
+	} else {
+		r.log("⏸️ ", "Next phase: %s. Continue with --resume %s", r.Next, r.StateFile)
+	}
 	return nil
 }
 
@@ -201,6 +233,7 @@ func setReplicas(js *object, controller, routers int64) error {
 }
 
 func (r *run) scale(ctx context.Context, controller, routers int64) error {
+	r.log("📝", "Setting Jumpstarter/%s replicas: controller=%d routers=%d", r.name, controller, routers)
 	js, err := r.get(ctx, "Jumpstarter", r.name)
 	if apierrors.IsNotFound(err) && !r.Existed && r.Next == "prepare" {
 		js = clean(r.items["Jumpstarter"][0])
@@ -219,10 +252,22 @@ func (r *run) scale(ctx context.Context, controller, routers int64) error {
 	return r.c.Patch(ctx, js, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
-func until(ctx context.Context, what string, check func(context.Context) (bool, error)) error {
-	err := wait.PollUntilContextTimeout(ctx, 2*time.Second, 4*time.Minute, true, check)
+func (r *run) until(ctx context.Context, what string, check func(context.Context) (bool, error)) error {
+	start := time.Now()
+	var next time.Duration
+	err := wait.PollUntilContextTimeout(ctx, 2*time.Second, 4*time.Minute, true, func(ctx context.Context) (bool, error) {
+		done, err := check(ctx)
+		if elapsed := time.Since(start); !done && err == nil && elapsed >= next {
+			r.log("⌛", "Waiting for %s (%s elapsed, 4m timeout)", what, elapsed.Round(time.Second))
+			next = elapsed + 10*time.Second
+		}
+		return done, err
+	})
 	if err != nil {
 		return fmt.Errorf("waiting for %s: %w", what, err)
+	}
+	if next > 0 {
+		r.log("✅", "Finished waiting for %s after %s", what, time.Since(start).Round(time.Second))
 	}
 	return nil
 }
@@ -273,17 +318,19 @@ func (r *run) stopped(ctx context.Context) error {
 }
 
 func (r *run) prepare(ctx context.Context) error {
+	r.log("⏸️ ", "Stopping controller and routers through the Jumpstarter operator")
 	if err := r.scale(ctx, 0, 0); err != nil {
 		return err
 	}
-	if err := until(ctx, "operator to suspend controller and routers", r.quiet); err != nil {
+	if err := r.until(ctx, "operator to suspend controller and routers", r.quiet); err != nil {
 		return err
 	}
+	r.log("✅", "Controller and router pods stopped")
 	return r.restoreTrust(ctx)
 }
 
 func (r *run) ready(ctx context.Context, name string) error {
-	return until(ctx, name, func(ctx context.Context) (bool, error) {
+	err := r.until(ctx, "Deployment/"+name+" readiness", func(ctx context.Context) (bool, error) {
 		d, err := r.get(ctx, "Deployment", name)
 		if apierrors.IsNotFound(err) {
 			return false, nil
@@ -295,6 +342,10 @@ func (r *run) ready(ctx context.Context, name string) error {
 		n, _, _ := unstructured.NestedInt64(d.Object, "status", "readyReplicas")
 		return gen >= d.GetGeneration() && n > 0, nil
 	})
+	if err == nil {
+		r.log("✅", "Deployment/%s is ready", name)
+	}
+	return err
 }
 
 func (r *run) reconciled(ctx context.Context) error {
@@ -316,19 +367,45 @@ func (r *run) reconciled(ctx context.Context) error {
 	if endpoint == "" {
 		return fmt.Errorf("cannot determine controller GRPC_ENDPOINT")
 	}
-	return until(ctx, "client and exporter reconciliation to "+endpoint, func(ctx context.Context) (bool, error) {
+	r.log("🔍", "Checking status.endpoint against Deployment/%s GRPC_ENDPOINT: %s", d.GetName(), endpoint)
+	for _, kind := range []string{"Client", "Exporter"} {
+		previous := map[string]int{}
+		for _, src := range r.items[kind] {
+			if old := value(src, "status", "endpoint"); old != endpoint {
+				previous[old]++
+			}
+		}
+		for old, n := range previous {
+			if old == "" {
+				old = "(unset)"
+			}
+			r.log("🔄", "Controller endpoint reconciliation for %d %s objects: %s → %s", n, kind, old, endpoint)
+		}
+	}
+	last := -1
+	total := len(r.items["Client"]) + len(r.items["Exporter"])
+	return r.until(ctx, "client and exporter reconciliation to "+endpoint, func(ctx context.Context) (bool, error) {
+		matched := 0
 		for _, kind := range []string{"Client", "Exporter"} {
 			items, err := r.list(ctx, kind)
 			if err != nil {
 				return false, err
 			}
 			for _, o := range items {
-				if r.items.find(kind, o.GetName()) != nil && value(&o, "status", "endpoint") != endpoint {
-					return false, nil
+				if r.items.find(kind, o.GetName()) != nil && value(&o, "status", "endpoint") == endpoint {
+					matched++
 				}
 			}
 		}
-		return true, nil
+		if matched == total {
+			r.log("✅", "All %d client and exporter endpoints match %s", total, endpoint)
+			return true, nil
+		}
+		if matched != last {
+			r.log("⌛", "Client and exporter endpoints reconciled: %d/%d", matched, total)
+			last = matched
+		}
+		return false, nil
 	})
 }
 
@@ -344,6 +421,7 @@ func (r *run) resume(ctx context.Context) error {
 		if err := r.verifyResources(ctx, true); err != nil {
 			return err
 		}
+		r.log("🔄", "Restoring router replica count to %d while the controller is stopped", r.Routers)
 		if err := r.scale(ctx, 0, r.Routers); err != nil {
 			return err
 		}
@@ -356,6 +434,7 @@ func (r *run) resume(ctx context.Context) error {
 	if err := r.verifyTrust(ctx); err != nil {
 		return err
 	}
+	r.log("🔄", "Restoring controller replica count to %d", r.Controller)
 	if err := r.scale(ctx, r.Controller, r.Routers); err != nil {
 		return err
 	}
@@ -369,6 +448,8 @@ func (r *run) resume(ctx context.Context) error {
 		if err := r.verifyResources(ctx, false); err != nil {
 			return err
 		}
+	} else {
+		r.log("⏸️ ", "Controller was suspended before restore; skipping endpoint reconciliation")
 	}
 	return r.verifyTrust(ctx)
 }

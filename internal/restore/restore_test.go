@@ -15,6 +15,27 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
+func TestEndpointProgress(t *testing.T) {
+	dep := blank("Deployment", "jumpstarter-controller", "lab")
+	env := []any{map[string]any{"name": "GRPC_ENDPOINT", "value": "target:443"}}
+	if err := unstructured.SetNestedSlice(dep.Object, []any{map[string]any{"env": env}}, "spec", "template", "spec", "containers"); err != nil {
+		t.Fatal(err)
+	}
+	src := blank("Exporter", "board", "lab")
+	src.Object["status"] = map[string]any{"endpoint": "source:443"}
+	live := src.DeepCopy()
+	live.Object["status"] = map[string]any{"endpoint": "target:443"}
+	var out bytes.Buffer
+	r := run{name: "jumpstarter", out: &out, items: inventory{"Exporter": {src}}, c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(dep, live).Build()}
+	r.Namespace = "lab"
+	if err := r.reconciled(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(out.Bytes(), []byte("source:443 → target:443")) || !bytes.Contains(out.Bytes(), []byte("endpoints match target:443")) {
+		t.Fatalf("missing endpoint reconciliation details: %s", out.String())
+	}
+}
+
 func TestSignerMigration(t *testing.T) {
 	secret := blank("Secret", "board-exporter", "lab")
 	secret.Object["data"] = map[string]any{"token": "YWJj"}

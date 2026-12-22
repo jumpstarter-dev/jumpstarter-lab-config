@@ -41,12 +41,17 @@ func init() {
 			if extract != "" && (o.DryRun || o.Phase != "all") {
 				return fmt.Errorf("--extract-only cannot be combined with --phase or --dry-run")
 			}
+			cmd.Printf("📦 Reading backup %s\n", o.Path)
 			b, err := restore.Open(cmd.Context(), o.Path, key)
 			if err != nil {
 				return err
 			}
 			if extract != "" {
-				return b.Extract(extract)
+				if err := b.Extract(extract); err != nil {
+					return err
+				}
+				cmd.Printf("✅ Extracted %d files to %s\n", len(b), extract)
+				return nil
 			}
 			if o.Context == "" || o.Namespace == "" {
 				return fmt.Errorf("--context and --namespace are required")
