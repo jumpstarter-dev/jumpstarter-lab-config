@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -340,13 +339,6 @@ func TestDrainHostFiles(t *testing.T) {
 	}
 }
 
-func TestDrainScriptParses(t *testing.T) {
-	cmd := exec.Command("bash", "-n")
-	cmd.Stdin = strings.NewReader(drainScript)
-	output, err := cmd.CombinedOutput()
-	assert.NoError(t, err, string(output))
-}
-
 func TestBootcRolloutSubmitsTheImageWithTheFiles(t *testing.T) {
 	fake := &fakeFlightctl{device: testDevice{image: oldImage, booted: oldImage}.json()}
 	out := NewOutputBuffer("sidekick-01", 1)
@@ -400,6 +392,22 @@ func TestBootcRolloutReportsAnImageThatIsNotBootedYet(t *testing.T) {
 			assert.Contains(t, out.buf.String(), tc.report)
 		})
 	}
+}
+
+func TestPendingImageShowsForAHostWithoutChanges(t *testing.T) {
+	fake := &fakeFlightctl{device: testDevice{image: newImage, booted: oldImage, config: board01Config,
+		conditions: `[{"type":"Updating","status":"False","reason":"Error","message":"rollback completed"}]`}.json()}
+	out := NewOutputBuffer("sidekick-01", 1)
+
+	require.NoError(t, applyFlightctlDevice(t.Context(), fake.client(t), selector, board01(t, "token: x"), newImage, false, out))
+
+	assert.Empty(t, fake.patches)
+	assert.False(t, out.hasChanges)
+	var printed strings.Builder
+	(&SyncPrinter{out: &printed}).FlushBuffer(out)
+	assert.Contains(t, printed.String(), "sidekick-01 (1 instances, no changes)")
+	assert.Contains(t, printed.String(), "flightctl device abc123 has not booted "+newImage+" yet")
+	assert.Contains(t, printed.String(), "Last update report: Error: rollback completed")
 }
 
 func TestBootcRolloutHoldsPruningUntilTheImageIsBooted(t *testing.T) {

@@ -196,9 +196,9 @@ func osUpdatePending(device *flightctl.Device) bool {
 // agent last reported about the update. The agent drains the exporters before it reboots, which
 // takes as long as their leases, and it does not report while the drain runs.
 func reportPendingImage(device *flightctl.Device, out *OutputBuffer) {
-	out.Printf("        ⏳ flightctl device %s has not booted %s yet\n", device.Metadata.Name, device.OSImage())
+	out.Noticef("        ⏳ flightctl device %s has not booted %s yet\n", device.Metadata.Name, device.OSImage())
 	if condition := device.UpdatingCondition(); condition != nil {
-		out.Printf("            Last update report: %s: %s\n", condition.Reason, condition.Message)
+		out.Noticef("            Last update report: %s: %s\n", condition.Reason, condition.Message)
 	}
 }
 
@@ -259,11 +259,11 @@ func (r retiredExporters) report(out *OutputBuffer) {
 		out.Printf("        🗑️ Exporter %s is no longer on this host: pruning its files\n", name)
 	}
 	for _, name := range r.held {
-		out.Printf("        ⏸️ Exporter %s is no longer on this host; keeping its files until the device runs its new OS image, "+
+		out.Noticef("        ⏸️ Exporter %s is no longer on this host; keeping its files until the device runs its new OS image, "+
 			"so that the drain before the reboot reaches it\n", name)
 	}
 	for _, name := range r.kept {
-		out.Printf("        ⚠️ Exporter %s is no longer on this host; keeping its files until an apply --prune selects it\n", name)
+		out.Noticef("        ⚠️ Exporter %s is no longer on this host; keeping its files until an apply --prune selects it\n", name)
 	}
 }
 
