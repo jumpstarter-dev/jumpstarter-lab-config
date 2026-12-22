@@ -28,3 +28,7 @@ go.work
 
 .vault_pass.txt
 .scratch/
+.backup/
+.backup-data/
+.vault_pass
+restore-state.yaml
