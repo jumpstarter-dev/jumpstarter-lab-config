@@ -15,6 +15,23 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
+func TestRestoreProgress(t *testing.T) {
+	var out bytes.Buffer
+	r := run{out: &out}
+	r.progress("Clients", 1, 4)
+	r.progress("Clients", 4, 4)
+	if out.String() != "    Clients: 4/4 (100%)\n" {
+		t.Fatalf("redirected output: %q", out.String())
+	}
+	out.Reset()
+	r.Progress = true
+	r.progress("Clients", 1, 4)
+	r.progress("Clients", 4, 4)
+	if !bytes.Contains(out.Bytes(), []byte("25%  1/4\r")) || !bytes.HasSuffix(out.Bytes(), []byte("100%  4/4\n")) {
+		t.Fatalf("interactive output: %q", out.String())
+	}
+}
+
 func TestEndpointProgress(t *testing.T) {
 	dep := blank("Deployment", "jumpstarter-controller", "lab")
 	env := []any{map[string]any{"name": "GRPC_ENDPOINT", "value": "target:443"}}

@@ -59,6 +59,10 @@ replica suspension support, and cert-manager with the operator's self-signed CA.
 Disable automatic sync and self-healing on the relevant Argo CD Applications.
 The command checks these applications but never modifies them.
 
+Interactive restores show progress bars with percentages and object counts.
+Use `-v` or `--verbose` for individual resource operations. Redirected output
+uses plain summaries instead of progress bars.
+
 ```shell
 # Optional: extract offline into a new directory, then edit the YAML lists.
 jumpstarter-lab-config restore --extract-only .backup/edit .backup/snapshot.tar.gz.enc

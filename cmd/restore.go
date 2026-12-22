@@ -2,10 +2,12 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/jumpstarter-dev/jumpstarter-lab-config/internal/restore"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -41,7 +43,12 @@ func init() {
 			if extract != "" && (o.DryRun || o.Phase != "all") {
 				return fmt.Errorf("--extract-only cannot be combined with --phase or --dry-run")
 			}
-			cmd.Printf("📦 Reading backup %s\n", o.Path)
+			out := cmd.OutOrStdout()
+			if f, ok := out.(*os.File); ok && !o.Verbose && os.Getenv("TERM") != "dumb" {
+				width, _, err := term.GetSize(int(f.Fd()))
+				o.Progress = err == nil && width >= 68
+			}
+			fmt.Fprintf(out, "Reading backup %s\n", o.Path)
 			b, err := restore.Open(cmd.Context(), o.Path, key)
 			if err != nil {
 				return err
@@ -50,7 +57,7 @@ func init() {
 				if err := b.Extract(extract); err != nil {
 					return err
 				}
-				cmd.Printf("✅ Extracted %d files to %s\n", len(b), extract)
+				fmt.Fprintf(out, "Extracted %d files to %s\n", len(b), extract)
 				return nil
 			}
 			if o.Context == "" || o.Namespace == "" {
@@ -69,7 +76,7 @@ func init() {
 			if err != nil {
 				return err
 			}
-			return restore.Run(cmd.Context(), c, b, o, cmd.OutOrStdout())
+			return restore.Run(cmd.Context(), c, b, o, out)
 		},
 	}
 	f := cmd.Flags()
@@ -81,5 +88,6 @@ func init() {
 	f.StringVar(&resume, "resume", "", "Continue from a checkpoint file")
 	f.StringVar(&o.Phase, "phase", "all", "all, prepare, resources or resume")
 	f.BoolVar(&o.DryRun, "dry-run", false, "Validate backup and target without writing")
+	f.BoolVarP(&o.Verbose, "verbose", "v", false, "Show individual resource operations instead of progress bars")
 	rootCmd.AddCommand(cmd)
 }

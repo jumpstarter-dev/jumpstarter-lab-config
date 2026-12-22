@@ -112,7 +112,7 @@ func (r *run) deleteExact(ctx context.Context, o *object) error {
 func (r *run) restoreTrust(ctx context.Context) error {
 	name := r.name + "-ca"
 	var cert *object
-	r.log("🔍", "Checking Certificate/%s and its issuer", name)
+	r.log("Checking Certificate/%s and its issuer", name)
 	if err := r.until(ctx, "operator CA", func(ctx context.Context) (bool, error) {
 		var err error
 		cert, err = r.get(ctx, "Certificate", name)
@@ -146,7 +146,7 @@ func (r *run) restoreTrust(ctx context.Context) error {
 			if !condition(&req, "Ready") {
 				return fmt.Errorf("CA issuance in progress: %s", req.GetName())
 			}
-			r.log("🗑️ ", "Removing completed CA CertificateRequest/%s", req.GetName())
+			r.log("Removing completed CA CertificateRequest/%s", req.GetName())
 			if err := r.deleteExact(ctx, &req); err != nil {
 				return err
 			}
@@ -163,6 +163,7 @@ func (r *run) restoreTrust(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
+	r.section("Checking server certificates against the restored CA")
 	if err := r.leaves(ctx, true); err != nil {
 		return err
 	}
@@ -216,7 +217,7 @@ func (r *run) leaves(ctx context.Context, reissue bool) error {
 				if s.GetAnnotations()["cert-manager.io/certificate-name"] != name || value(s, "type") != "kubernetes.io/tls" {
 					return fmt.Errorf("refusing to replace unmanaged TLS Secret/%s", name)
 				}
-				r.log("🔄", "Reissuing Certificate/%s", name)
+				r.log("Reissuing Certificate/%s", name)
 				if err := r.deleteExact(ctx, s); err != nil {
 					return err
 				}
@@ -233,7 +234,7 @@ func (r *run) leaves(ctx context.Context, reissue bool) error {
 			return err
 		}
 		if reissue {
-			r.log("✅", "Verified Certificate/%s against the restored CA and target DNS names", name)
+			r.log("Verified Certificate/%s", name)
 		}
 	}
 	if !seen[r.name+"-controller-tls"] {
@@ -248,7 +249,9 @@ func (r *run) leaves(ctx context.Context, reissue bool) error {
 }
 
 func (r *run) verifyTrust(ctx context.Context) error {
-	r.log("🔍", "Verifying signing Secrets, TLS chains and published CA bundle")
+	if r.Verbose {
+		r.log("Verifying signing Secrets, TLS chains and published CA bundle")
+	}
 	for _, obj := range [][2]string{{"Issuer", r.name + "-selfsigned-issuer"}, {"Certificate", r.name + "-ca"}, {"Issuer", r.name + "-ca-issuer"}} {
 		if err := r.until(ctx, obj[1]+" readiness", func(ctx context.Context) (bool, error) {
 			current, err := r.get(ctx, obj[0], obj[1])

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
-	"sync/atomic"
+	"sync"
 
 	"golang.org/x/sync/errgroup"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -136,18 +136,20 @@ func (r *run) put(ctx context.Context, src *object, status bool) error {
 		}
 	}
 	o.SetOwnerReferences(refs)
-	action, icon := "Updating", "📝"
-	if create {
-		action, icon = "Creating", "➕"
+	if r.Verbose || (o.GetKind() == "Secret" && r.trustSecret(o.GetName())) {
+		action := "Updating"
+		if create {
+			action = "Creating"
+		}
+		detail := ""
+		if status {
+			detail = " with status"
+		}
+		if owner := metav1.GetControllerOf(o); owner != nil {
+			detail += fmt.Sprintf(" (owner: %s/%s)", owner.Kind, owner.Name)
+		}
+		r.log("%s %s/%s%s", action, o.GetKind(), o.GetName(), detail)
 	}
-	detail := ""
-	if status {
-		detail = " with status"
-	}
-	if owner := metav1.GetControllerOf(o); owner != nil {
-		detail += fmt.Sprintf(" (owner: %s/%s)", owner.Kind, owner.Name)
-	}
-	r.log(icon, "%s %s/%s%s", action, o.GetKind(), o.GetName(), detail)
 	if create {
 		err = r.c.Create(ctx, o)
 	} else {
@@ -232,6 +234,7 @@ func (r *run) validate() error {
 }
 
 func (r *run) resources(ctx context.Context) error {
+	r.section("Restoring application state with services suspended")
 	if err := r.verifyTrust(ctx); err != nil {
 		return err
 	}
@@ -248,8 +251,13 @@ func (r *run) resources(ctx context.Context) error {
 				}
 			}
 		}
-		r.log("🔄", "Restoring %s: %d objects", kind, len(objects))
-		var completed atomic.Int64
+		label := map[string]string{"Client": "Clients", "Exporter": "Exporters", "ExporterAccessPolicy": "Access policies", "Secret": "Credential secrets", "Lease": "Leases"}[kind]
+		if r.Verbose {
+			r.section(label)
+		}
+		r.progress(label, 0, len(objects))
+		var mu sync.Mutex
+		completed := 0
 		group, work := errgroup.WithContext(ctx)
 		group.SetLimit(8)
 		for _, o := range objects {
@@ -260,16 +268,16 @@ func (r *run) resources(ctx context.Context) error {
 				if err := r.put(work, o, kind != "Secret" && kind != "ExporterAccessPolicy"); err != nil {
 					return fmt.Errorf("%s/%s: %w", kind, o.GetName(), err)
 				}
-				if count := completed.Add(1); count%25 == 0 && count < int64(len(objects)) {
-					r.log("✅", "Restored %s: %d/%d", kind, count, len(objects))
-				}
+				mu.Lock()
+				completed++
+				r.progress(label, completed, len(objects))
+				mu.Unlock()
 				return nil
 			})
 		}
 		if err := group.Wait(); err != nil {
 			return err
 		}
-		r.log("✅", "Restored %s: %d/%d", kind, completed.Load(), len(objects))
 	}
 	return r.stopped(ctx)
 }
@@ -287,7 +295,7 @@ func retainedAsLegacy(src, live *object) bool {
 
 // Check the server's stored objects, including /status, before enabling reconciliation.
 func (r *run) verifyResources(ctx context.Context, suspended bool) error {
-	r.log("🔍", "Verifying restored identities, credentials, ownership and leases")
+	r.log("Verifying restored identities, credentials, ownership and leases")
 	live := inventory{}
 	var rotated, changed int
 	for _, kind := range []string{"Client", "Exporter", "Lease", "ExporterAccessPolicy", "Secret"} {
@@ -342,7 +350,7 @@ func (r *run) verifyResources(ctx context.Context, suspended bool) error {
 		}
 	}
 	if rotated > 0 {
-		r.log("✅", "Verified legacy token hashes for %d rotated credentials", rotated)
+		r.log("Verified legacy token hashes for %d rotated credentials", rotated)
 	}
 	if changed > 0 {
 		return fmt.Errorf("credential verification: %d unexpected token changes", changed)
