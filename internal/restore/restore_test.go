@@ -230,4 +230,11 @@ func TestCheckpointKeepsOriginalCounts(t *testing.T) {
 	if err != nil || s != r.State {
 		t.Fatalf("resume: %+v %v", s, err)
 	}
+	r.Next = "done"
+	if err := r.save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.save(); err != nil {
+		t.Fatalf("could not reuse checkpoint path after completion: %v", err)
+	}
 }

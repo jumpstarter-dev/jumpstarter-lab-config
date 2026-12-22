@@ -109,7 +109,9 @@ jumpstarter-lab-config restore --resume restore-state.yaml --phase resume
 After an interruption, fix the reported problem and run
 `jumpstarter-lab-config restore --resume restore-state.yaml` to retry the
 checkpointed phase and finish. Repeat `--key-file` if needed. There is no
-automatic rollback. Use a separate state file for each restore. The checkpoint
+automatic rollback. The checkpoint is removed after successful final verification.
+If an older run left a file with `next: done`, move it aside before starting a
+new restore. Keep unfinished checkpoints for `--resume`. The checkpoint
 binds the backup to its API server and namespace UID; it contains no key material.
 
 The controller may rotate credentials after startup. Restore accepts a rotated

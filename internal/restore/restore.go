@@ -23,6 +23,7 @@ import (
 const (
 	PhaseAll     = "all"
 	phasePrepare = "prepare"
+	phaseDone    = "done"
 )
 
 type State struct {
@@ -136,7 +137,16 @@ func (r *run) save() error {
 		r.Resume = true
 		return nil
 	}
-	return os.Rename(f.Name(), r.StateFile)
+	if err := os.Rename(f.Name(), r.StateFile); err != nil {
+		return err
+	}
+	// Persist completion first so a cleanup failure never leaves a resumable phase.
+	if r.Next == phaseDone {
+		if err := os.Remove(r.StateFile); err != nil {
+			r.log("Warning: could not remove completed checkpoint: %v", err)
+		}
+	}
+	return nil
 }
 
 func replicas(js *object, component string, fallback int64) int64 {
@@ -233,7 +243,7 @@ func (r *run) preflight(ctx context.Context, digest string) error {
 }
 
 func (r *run) runPhases(ctx context.Context) error {
-	phases := []string{phasePrepare, "resources", "resume", "done"}
+	phases := []string{phasePrepare, "resources", "resume", phaseDone}
 	steps := []struct {
 		description string
 		execute     func(context.Context) error
@@ -283,7 +293,7 @@ func (r *run) runPhases(ctx context.Context) error {
 			break
 		}
 	}
-	if r.Next == "done" {
+	if r.Next == phaseDone {
 		_, _ = fmt.Fprintln(r.out, "\n✅ Restore complete")
 	} else {
 		_, _ = fmt.Fprintf(r.out, "\n⏸️  Next phase: %s. Continue with --resume %s\n", r.Next, r.StateFile)
