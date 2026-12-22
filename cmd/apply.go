@@ -43,6 +43,7 @@ var applyCmd = &cobra.Command{
 	SilenceUsage: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		dryRun, _ := cmd.Flags().GetBool("dry-run")
+		forceRestart, _ := cmd.Flags().GetBool("force-restart")
 		prune, _ := cmd.Flags().GetBool("prune")
 		vaultPassFile, _ := cmd.Flags().GetString("vault-password-file")
 		debugConfigs, _ := cmd.Flags().GetBool("debug-configs")
@@ -137,7 +138,7 @@ var applyCmd = &cobra.Command{
 		}
 
 		exporterHostSyncer := host.NewExporterHostSyncer(cfg, tapplier, serviceParametersMap, dryRun, prune, debugConfigs,
-			exporterFilter, parallel, flightctlConfig)
+			forceRestart, exporterFilter, parallel, flightctlConfig)
 
 		err = exporterHostSyncer.SyncExporterHosts(cmd.Context())
 		if err != nil {
@@ -168,6 +169,8 @@ var applyCmd = &cobra.Command{
 func init() {
 	// Add flags to apply command
 	applyCmd.Flags().Bool("dry-run", false, "Show what would be applied without making changes")
+	applyCmd.Flags().Bool("force-restart", false,
+		"Restart selected SSH-managed exporters immediately, even if unchanged (interrupts active leases)")
 	applyCmd.Flags().Bool("prune", false, "Delete resources that are no longer defined in configuration")
 	applyCmd.Flags().String("vault-password-file", "", "Path to the vault password file for decrypting variables")
 	applyCmd.Flags().Bool("debug-configs", false, "Show debug configs")

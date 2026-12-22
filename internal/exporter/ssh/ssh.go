@@ -40,7 +40,7 @@ type HostManager interface {
 	Status() (string, error)
 	NeedsUpdate() (bool, error)
 	Diff() (string, error)
-	Apply(exporterConfig *v1alpha1.ExporterConfigTemplate, dryRun bool) error
+	Apply(exporterConfig *v1alpha1.ExporterConfigTemplate, dryRun, forceRestart bool) error
 	RunHostCommand(command string) (*CommandResult, error)
 	GetBootcStatus() BootcStatus
 	HandleBootcUpgrade(dryRun bool) error
@@ -188,24 +188,10 @@ func (m *SSHHostManager) Diff() (string, error) {
 	return "Not implemented yet", nil
 }
 
-func (m *SSHHostManager) Apply(exporterConfig *v1alpha1.ExporterConfigTemplate, dryRun bool) error {
+func (m *SSHHostManager) Apply(exporterConfig *v1alpha1.ExporterConfigTemplate, dryRun, forceRestart bool) error {
 	files, err := template.HostFiles(exporterConfig)
 	if err != nil {
 		return err
-	}
-
-	// Helper function to restart service, gracefully wating on lease exit
-	restartGracefully := func(serviceName string, dryRun bool) {
-		if !dryRun {
-			_, enableErr := m.runCommand(fmt.Sprintf("command -v podman >/dev/null 2>&1 && podman kill -s SIGHUP %q || systemctl kill -s SIGHUP %q", serviceName, serviceName))
-			if enableErr != nil {
-				_, _ = fmt.Fprintf(m.writer, "        ❌ Failed to signal %s: %v\n", serviceName, enableErr)
-			} else {
-				_, _ = fmt.Fprintf(m.writer, "        ✅ %s signalled to restart when not leased\n", serviceName)
-			}
-		} else {
-			_, _ = fmt.Fprintf(m.writer, "        📄 Would trigger restart of %s\n", serviceName)
-		}
 	}
 
 	svcName := files.ExporterName
@@ -230,26 +216,53 @@ func (m *SSHHostManager) Apply(exporterConfig *v1alpha1.ExporterConfigTemplate, 
 			_, _ = fmt.Fprintf(m.writer, "        📄 Bootc upgrade in progress, would skip exporter service restarts/container updates\n")
 		} else {
 			_, _ = fmt.Fprintf(m.writer, "        ⚠️ Bootc upgrade in progress, skipping exporter service restarts/container updates\n")
+		}
+		return nil
+	}
+
+	changed := changedExporterConfig || changedContainer || changedService
+	if changed && !dryRun {
+		if _, err := m.runCommand("systemctl daemon-reload"); err != nil {
+			return fmt.Errorf("failed to reload systemd: %w", err)
+		}
+		if changedService {
+			if _, err := m.runCommand(fmt.Sprintf("systemctl enable %q", svcName)); err != nil {
+				return fmt.Errorf("failed to enable exporter: %w", err)
+			}
+		}
+	}
+	return m.syncService(exporterConfig, changed, dryRun, forceRestart)
+}
+
+func (m *SSHHostManager) syncService(exporterConfig *v1alpha1.ExporterConfigTemplate, changed, dryRun, forceRestart bool) error {
+	svcName := exporterConfig.Spec.ExporterMetadata.Name
+	if forceRestart {
+		if dryRun {
+			_, _ = fmt.Fprintf(m.writer, "        📄 Would restart %s immediately without waiting for leases\n", svcName)
 			return nil
+		}
+		if _, err := m.runCommand(fmt.Sprintf("systemctl restart %q", svcName)); err != nil {
+			return fmt.Errorf("failed to force restart %s: %w", svcName, err)
+		}
+		_, _ = fmt.Fprintf(m.writer, "        ✅ Service %s restarted immediately\n", svcName)
+		return nil
+	}
+
+	restartGracefully := func(serviceName string, dryRun bool) {
+		if !dryRun {
+			_, enableErr := m.runCommand(fmt.Sprintf("command -v podman >/dev/null 2>&1 && podman kill -s SIGHUP %q || systemctl kill -s SIGHUP %q", serviceName, serviceName))
+			if enableErr != nil {
+				_, _ = fmt.Fprintf(m.writer, "        ❌ Failed to signal %s: %v\n", serviceName, enableErr)
+			} else {
+				_, _ = fmt.Fprintf(m.writer, "        ✅ %s signalled to restart when not leased\n", serviceName)
+			}
+		} else {
+			_, _ = fmt.Fprintf(m.writer, "        📄 Would trigger restart of %s\n", serviceName)
 		}
 	}
 
-	// Only if bootc is not updating, we restart/start services and pull containers
-	// otherwise it's too much pressure on the system
-
-	if changedExporterConfig || changedContainer || changedService {
+	if changed {
 		if !dryRun {
-			_, err := m.runCommand("systemctl daemon-reload")
-			if err != nil {
-				return fmt.Errorf("failed to reload systemd: %w", err)
-			}
-			if changedService {
-				_, err = m.runCommand("systemctl enable " + fmt.Sprintf("%q", svcName))
-				if err != nil {
-					return fmt.Errorf("failed to enable exporter: %w", err)
-				}
-			}
-
 			statusResult, _ := m.runCommand("systemctl is-active " + fmt.Sprintf("%q", svcName))
 			serviceRunning := statusResult != nil && statusResult.ExitCode == 0 && strings.TrimSpace(statusResult.Stdout) == systemdStateActive
 

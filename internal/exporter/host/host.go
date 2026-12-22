@@ -62,6 +62,7 @@ type ExporterHostSyncer struct {
 	serviceParametersMap map[string]template.ServiceParameters
 	dryRun               bool
 	debugConfigs         bool
+	forceRestart         bool
 	exporterFilter       *regexp.Regexp
 	retryConfig          RetryConfig
 	parallelism          int
@@ -74,7 +75,7 @@ type ExporterHostSyncer struct {
 func NewExporterHostSyncer(cfg *config.Config,
 	tapplier *templating.TemplateApplier,
 	serviceParametersMap map[string]template.ServiceParameters,
-	dryRun, prune, debugConfigs bool,
+	dryRun, prune, debugConfigs, forceRestart bool,
 	exporterFilter *regexp.Regexp,
 	parallelism int,
 	flightctlConfigPath string) *ExporterHostSyncer {
@@ -85,6 +86,7 @@ func NewExporterHostSyncer(cfg *config.Config,
 		dryRun:               dryRun,
 		prune:                prune,
 		debugConfigs:         debugConfigs,
+		forceRestart:         forceRestart,
 		exporterFilter:       exporterFilter,
 		parallelism:          parallelism,
 		flightctlConfigPath:  flightctlConfigPath,
@@ -184,7 +186,7 @@ func (e *ExporterHostSyncer) processExporterInstance(exporterInstance *api.Expor
 	if err != nil {
 		return err
 	}
-	return hostSsh.Apply(tcfg, e.dryRun)
+	return hostSsh.Apply(tcfg, e.dryRun, e.forceRestart)
 }
 
 // renderExporterInstance renders the templates of a single exporter instance

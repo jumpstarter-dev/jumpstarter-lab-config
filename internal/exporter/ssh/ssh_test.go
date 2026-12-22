@@ -18,6 +18,20 @@ import (
 
 const testPassword = "testpass"
 
+func TestForceRestart(t *testing.T) {
+	var out strings.Builder
+	m := &SSHHostManager{writer: &out}
+	cfg := &v1alpha1.ExporterConfigTemplate{}
+	cfg.Spec.ExporterMetadata.Name = "board-01"
+	for _, changed := range []bool{false, true} {
+		out.Reset()
+		assert.NoError(t, m.syncService(cfg, changed, true, true))
+		assert.Contains(t, out.String(), "Would restart board-01 immediately")
+		// Without an SSH connection, a real restart must report failure.
+		assert.ErrorContains(t, m.syncService(cfg, changed, false, true), "failed to force restart board-01")
+	}
+}
+
 // Test data helpers
 func generateTestSSHKey(t *testing.T, passphrase string) []byte {
 	t.Helper()
