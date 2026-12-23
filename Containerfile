@@ -1,5 +1,5 @@
 # Build the manager binary
-FROM registry.access.redhat.com/ubi10/go-toolset:1.26.3 AS builder
+FROM registry.access.redhat.com/ubi10/go-toolset:1.27.4 AS builder
 ARG TARGETOS
 ARG TARGETARCH
 
