@@ -29,7 +29,9 @@ import (
 
 // OutputBuffer collects output for a single host, allowing atomic flush to stdout.
 type OutputBuffer struct {
-	buf              bytes.Buffer
+	buf bytes.Buffer
+	// notices repeats the part of buf that also shows for a host without changes.
+	notices          bytes.Buffer
 	hostName         string
 	hasChanges       bool
 	hasErrors        bool
@@ -59,6 +61,12 @@ func (o *OutputBuffer) Done() {
 // Printf writes formatted output to the buffer.
 func (o *OutputBuffer) Printf(format string, args ...any) {
 	_, _ = fmt.Fprintf(&o.buf, format, args...)
+}
+
+// Noticef writes formatted output that also shows when the host has no changes.
+func (o *OutputBuffer) Noticef(format string, args ...any) {
+	o.Printf(format, args...)
+	_, _ = fmt.Fprintf(&o.notices, format, args...)
 }
 
 // Writer returns the underlying writer for passing to subsystems.
@@ -129,7 +137,7 @@ func (p *SyncPrinter) AddRetryStats(queued, succeeded int32) {
 }
 
 // FlushBuffer atomically writes a host's buffered output to stdout.
-// Hosts with no changes get a compact one-line summary.
+// Hosts with no changes get a compact one-line summary, followed by their notices.
 // Hosts with changes or errors show their full buffered output.
 // Skipped hosts get a compact one-line skip summary.
 func (p *SyncPrinter) FlushBuffer(ob *OutputBuffer) {
@@ -165,6 +173,7 @@ func (p *SyncPrinter) FlushBuffer(ob *OutputBuffer) {
 		} else {
 			_, _ = fmt.Fprintf(w, "  ✅ %s (%d instances, no changes) [%s]\n", ob.hostName, ob.instanceCount, formatDuration(ob.duration))
 		}
+		_, _ = fmt.Fprint(w, ob.notices.String())
 	}
 }
 

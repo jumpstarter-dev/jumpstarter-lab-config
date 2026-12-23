@@ -54,8 +54,13 @@ type FlightCtlDevice struct {
 	// device by a label, such as the alias label that the agent sets to the hostname.
 	// +kubebuilder:validation:MinProperties=1
 	DeviceSelector map[string]string `json:"deviceSelector"`
-	// ManageBootc rolls out the host OS image after draining its exporters.
+	// ManageBootc makes apply roll out spec.containerImage as the OS image of the device.
 	ManageBootc bool `json:"manageBootc,omitempty"`
+	// DrainTimeout is how long the host waits for its exporters to finish their leases before it
+	// reboots into a new OS image. Set it to the longest lease that the exporters allow. When it runs
+	// out, the host starts its exporters again and Flight Control fails the update. Defaults to 48h.
+	// +optional
+	DrainTimeout *metav1.Duration `json:"drainTimeout,omitempty"`
 }
 
 type SSHCredentials struct {

@@ -17,6 +17,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// legacyBootcDrainAnnotation marks an exporter that apply disabled for a bootc rollout before the
+// drain moved to the exporter hosts. Updating such an exporter gives it back the lease eligibility
+// that Git configures and drops the mark.
+const legacyBootcDrainAnnotation = "jumpstarter.dev/bootc-drain"
+
 // listExporters lists all exporters in the instance's namespace
 func (i *Instance) listExporters(ctx context.Context) (*v1alpha1.ExporterList, error) {
 	exporters := &v1alpha1.ExporterList{}
@@ -65,10 +70,7 @@ func (i *Instance) updateExporter(ctx context.Context, oldExporter, exporter *v1
 		// Prepare metadata (annotations, namespace, etc.)
 		// For updates, we want to preserve existing annotations and merge new ones
 		i.prepareMetadata(&updatedExporter.ObjectMeta, exporter.Annotations)
-		delete(updatedExporter.Annotations, bootcDrainAnnotation)
-		if target := latestExporter.Annotations[bootcDrainAnnotation]; target != "" {
-			holdExporterForBootc(updatedExporter, target)
-		}
+		delete(updatedExporter.Annotations, legacyBootcDrainAnnotation)
 
 		// Only print diff on first attempt to avoid spam
 		if attempt == 0 {
@@ -124,7 +126,6 @@ func (i *Instance) updateExporter(ctx context.Context, oldExporter, exporter *v1
 func (i *Instance) createExporter(ctx context.Context, exporter *v1alpha1.Exporter) error {
 	// Prepare metadata (annotations, namespace, etc.)
 	i.prepareMetadata(&exporter.ObjectMeta, exporter.Annotations)
-	delete(exporter.Annotations, bootcDrainAnnotation)
 
 	if i.dryRun {
 		fmt.Printf("➕ [%s] Would create exporter %s in namespace %s\n", i.config.Name, exporter.Name, exporter.Namespace)
@@ -205,10 +206,6 @@ func (i *Instance) deleteExporter(ctx context.Context, name string) error {
 	if !i.prune {
 		fmt.Printf("⚠️ [%s] Exporter %s in namespace %s is not in the configuration; use --prune to delete it\n", i.config.Name, name, namespace)
 		return nil
-	}
-
-	if exporter.Annotations[bootcDrainAnnotation] != "" {
-		return fmt.Errorf("exporter %s is held for a bootc rollout", name)
 	}
 
 	if i.dryRun {

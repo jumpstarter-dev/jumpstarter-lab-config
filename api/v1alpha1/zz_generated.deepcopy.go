@@ -21,6 +21,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -414,6 +415,11 @@ func (in *FlightCtlDevice) DeepCopyInto(out *FlightCtlDevice) {
 		for key, val := range *in {
 			(*out)[key] = val
 		}
+	}
+	if in.DrainTimeout != nil {
+		in, out := &in.DrainTimeout, &out.DrainTimeout
+		*out = new(v1.Duration)
+		**out = **in
 	}
 }
 

@@ -157,8 +157,7 @@ type DeviceMetadata struct {
 	// Owner is set when a fleet owns the device, for example "Fleet/lab".
 	Owner string `json:"owner"`
 	// ResourceVersion changes with every change to the device.
-	ResourceVersion string            `json:"resourceVersion"`
-	Annotations     map[string]string `json:"annotations"`
+	ResourceVersion string `json:"resourceVersion"`
 }
 
 // DeviceSpec is the part of a device's spec that we read.
@@ -176,21 +175,14 @@ type DeviceStatus struct {
 	OS struct {
 		ImageDigest string `json:"imageDigest"`
 	} `json:"os"`
-	Summary struct {
-		Status string `json:"status"`
-	} `json:"summary"`
-	Updated struct {
-		Status string `json:"status"`
-	} `json:"updated"`
 	Conditions []DeviceCondition `json:"conditions"`
 }
 
 // DeviceCondition is a condition the agent reports about the device, such as the state of an update.
 type DeviceCondition struct {
-	Type               string    `json:"type"`
-	Reason             string    `json:"reason"`
-	Message            string    `json:"message"`
-	LastTransitionTime time.Time `json:"lastTransitionTime"`
+	Type    string `json:"type"`
+	Reason  string `json:"reason"`
+	Message string `json:"message"`
 }
 
 // UpdatingCondition returns the condition in which the agent reports on the last update of the
@@ -204,43 +196,11 @@ func (d *Device) UpdatingCondition() *DeviceCondition {
 	return nil
 }
 
-// UpdateFailure returns the message of an update that the agent gave up on: it does not retry such
-// an update, and rolled the device back to what it ran before. A report equal to earlier, the one the
-// device had before the update was submitted, is about an earlier update. The agent writes every
-// field of both, so no clock of ours takes part.
-func (d *Device) UpdateFailure(earlier *DeviceCondition) (string, bool) {
-	condition := d.UpdatingCondition()
-	if condition == nil || condition.Reason != "Error" || condition.sameReport(earlier) {
-		return "", false
-	}
-	return condition.Message, true
-}
-
-func (c *DeviceCondition) sameReport(other *DeviceCondition) bool {
-	return other != nil && c.Reason == other.Reason && c.Message == other.Message &&
-		c.LastTransitionTime.Equal(other.LastTransitionTime)
-}
-
-// RenderedVersion returns the version of the spec that flightctl rendered last. flightctl renders a
-// changed spec after accepting it, and reports the device up to date once its agent applied the
-// rendered version: until the version moves, the status of the device is about the spec before.
-func (d *Device) RenderedVersion() string {
-	return d.Metadata.Annotations["device-controller/renderedVersion"]
-}
-
 func (d *Device) OSImage() string {
 	if d.Spec == nil || d.Spec.OS == nil {
 		return ""
 	}
 	return d.Spec.OS.Image
-}
-
-func (c *Client) GetDevice(ctx context.Context, name string) (*Device, error) {
-	var device Device
-	if err := c.get(ctx, "/api/v1/devices/"+url.PathEscape(name), nil, &device); err != nil {
-		return nil, err
-	}
-	return &device, nil
 }
 
 // Config returns the config providers of the device, none when it has no spec.
@@ -279,13 +239,8 @@ type patchOp struct {
 	Value any    `json:"value"`
 }
 
-// SetDeviceConfig replaces the config providers of a device and leaves the rest of its spec alone.
-// It fails when the device changed since it was read, instead of overwriting that change.
-func (c *Client) SetDeviceConfig(ctx context.Context, device *Device, config []json.RawMessage) error {
-	return c.UpdateDevice(ctx, device, config, "")
-}
-
-// UpdateDevice patches the requested config and OS fields under one resource version precondition.
+// UpdateDevice patches the requested config and OS fields under one resource version precondition,
+// so it fails when the device changed since it was read instead of overwriting that change.
 // A nil config or empty image leaves that field alone.
 func (c *Client) UpdateDevice(ctx context.Context, device *Device, config []json.RawMessage, image string) error {
 	const add = "add"

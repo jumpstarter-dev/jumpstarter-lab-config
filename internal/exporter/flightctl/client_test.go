@@ -74,7 +74,7 @@ func TestFindDeviceNeedsExactlyOneMatch(t *testing.T) {
 	}
 }
 
-func TestSetDeviceConfig(t *testing.T) {
+func TestUpdateDeviceConfig(t *testing.T) {
 	config := []json.RawMessage{json.RawMessage(`{"name":"jumpstarter-exporters","inline":[]}`)}
 
 	for name, tc := range map[string]struct {
@@ -101,7 +101,7 @@ func TestSetDeviceConfig(t *testing.T) {
 			}))
 			defer server.Close()
 
-			require.NoError(t, newTestClient(t, server, "").SetDeviceConfig(context.Background(), tc.device, config))
+			require.NoError(t, newTestClient(t, server, "").UpdateDevice(context.Background(), tc.device, config, ""))
 
 			assert.Equal(t, http.MethodPatch, request.Method)
 			assert.Equal(t, "/api/v1/devices/abc123", request.URL.Path)
@@ -117,8 +117,8 @@ func TestAPIErrorIsReported(t *testing.T) {
 	}))
 	defer server.Close()
 
-	err := newTestClient(t, server, "").SetDeviceConfig(context.Background(),
-		&Device{Metadata: DeviceMetadata{Name: "abc123"}, Spec: &DeviceSpec{}}, nil)
+	err := newTestClient(t, server, "").UpdateDevice(context.Background(),
+		&Device{Metadata: DeviceMetadata{Name: "abc123"}, Spec: &DeviceSpec{}}, nil, "")
 	assert.ErrorContains(t, err, "409 Conflict")
 	assert.ErrorContains(t, err, "it has an owner")
 }
@@ -151,18 +151,19 @@ func TestUpdateDeviceSetsConfigAndOSInOnePatch(t *testing.T) {
 		{"op":"add","path":"/spec/os/image","value":"`+image+`"}]`, string(body))
 }
 
-func TestGetDeviceInOrganization(t *testing.T) {
+func TestFindDeviceInOrganization(t *testing.T) {
 	var request *http.Request
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		request = r
-		_, _ = io.WriteString(w, `{"metadata":{"name":"abc123"}}`)
+		_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"abc123"}}]}`)
 	}))
 	defer server.Close()
 
-	device, err := newTestClient(t, server, "org-1").GetDevice(context.Background(), "abc123")
+	device, err := newTestClient(t, server, "org-1").FindDevice(context.Background(), map[string]string{"alias": "x"})
 	require.NoError(t, err)
 
-	assert.Equal(t, "/api/v1/devices/abc123", request.URL.Path)
+	assert.Equal(t, "/api/v1/devices", request.URL.Path)
 	assert.Equal(t, "org-1", request.URL.Query().Get("org_id"))
+	assert.Equal(t, "alias=x", request.URL.Query().Get("labelSelector"))
 	assert.Equal(t, "abc123", device.Metadata.Name)
 }
