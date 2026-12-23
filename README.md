@@ -57,12 +57,14 @@ export PATH="${HOME}/.local/bin:${PATH}"
 trusted backup, an existing namespace, a running Jumpstarter operator with
 replica suspension support, and cert-manager with the operator's self-signed CA.
 Disable automatic sync and self-healing on the relevant Argo CD Applications.
-The command checks these applications but never modifies them. If the Argo CD
-Application API is absent, it skips this check. Read errors still block restore.
+Restore checks both plain and namespace-prefixed tracking IDs. It skips
+Applications with a different explicit API host, but checks named destinations
+and in-cluster aliases. If the Argo CD Application API is absent, it skips this
+check. Read errors still block restore.
 
-After preflight, each live invocation (including `--resume`) displays the
-context, API server and namespace. Type the exact context name and press Enter
-to proceed. `--dry-run` and `--extract-only` skip confirmation.
+After preflight, each live invocation displays the context, API server and
+namespace. Type the exact context name and press Enter to proceed. `--dry-run`
+and `--extract-only` skip confirmation.
 
 Interactive restores show progress bars with percentages and object counts.
 Use `-v` or `--verbose` for individual resource operations. Redirected output
@@ -75,49 +77,45 @@ jumpstarter-lab-config restore --extract-only .backup/edit .backup/snapshot.tar.
 # Check the edited backup and target without writing anything.
 jumpstarter-lab-config restore --context autodev2 -n jumpstarter-lab --dry-run .backup/edit
 
-# Run all phases from the edited directory.
+# Restore from the edited directory.
 jumpstarter-lab-config restore --context autodev2 -n jumpstarter-lab .backup/edit
-```
 
-For encrypted input OpenSSL reads `.vault_pass` in the current directory, or
-`--key-file PATH`. Extracted files contain plaintext credentials. Keep the
-original input available and unchanged until the restore completes.
-
-Alternatively, run one phase at a time directly from an encrypted archive:
-
-```shell
+# Or restore directly from an encrypted archive.
 jumpstarter-lab-config restore --context autodev2 -n jumpstarter-lab \
-  --phase prepare --state-file restore-state.yaml .backup/snapshot.tar.gz.enc
-jumpstarter-lab-config restore --resume restore-state.yaml --phase resources
-jumpstarter-lab-config restore --resume restore-state.yaml --phase resume
+  --key-file .vault_pass .backup/snapshot.tar.gz.enc
 ```
 
-1. **prepare** records original counts, then suspends the controller and routers
-   via the Jumpstarter CR. Existing target configuration is preserved. If the CR
-   is absent, edit the backup's domain and endpoints for the target before use.
-   The operator provisions missing resources. Restore replaces the CA and signing
-   keys, annotates the Jumpstarter CR to trigger CA publication by the operator,
-   and reissues managed leaf certificates against the restored CA.
-2. **resources** overwrites matching clients, exporters, policies, credential
-   Secrets and leases, restoring status and remapping ownership. Unrelated
-   Secrets and objects absent from the backup are not pruned. Lease exporter
-   ownership is removed on import; the current controller may add it again.
-3. **resume** checks restored state, starts routers then the controller at the
-   original counts, and checks readiness and trust. Previously suspended
-   components stay suspended.
+Restore reads the first line of `--key-file` (default `.vault_pass`) and
+decrypts archives in memory. Extracted files contain plaintext credentials.
 
-After an interruption, fix the reported problem and run
-`jumpstarter-lab-config restore --resume restore-state.yaml` to retry the
-checkpointed phase and finish. Repeat `--key-file` if needed. There is no
-automatic rollback. The checkpoint is removed after successful final verification.
-If an older run left a file with `next: done`, move it aside before starting a
-new restore. Keep unfinished checkpoints for `--resume`. The checkpoint
-binds the backup to its API server and namespace UID; it contains no key material.
+1. **Suspend services and restore trust.** Restore saves the original replica
+   counts in `jumpstarter.dev/restore-replicas` on the Jumpstarter CR in the
+   same write that suspends the controller and routers. An existing CR keeps its
+   configuration. If the CR is absent, edit the backup's domain and endpoints
+   for the target before use. Restore replaces the CA and signing keys, asks the
+   operator to publish the CA and reissues managed TLS certificates.
+2. **Restore resources.** Restore imports clients, standalone exporters, access
+   policies, credential Secrets and leases. It remaps owners and refuses to
+   overwrite another owner's credentials. **ExporterSet members, their Secrets
+   and their leases are skipped**, including pending leases targeting a set.
+   An active target lease absent from the backup takes precedence over a
+   conflicting backup lease. Unrelated objects are not pruned. The controller
+   may reattach exporter ownership to imported leases after startup.
+3. **Restart and verify.** Restore checks the stored resources and policies,
+   starts the routers, then restores the controller count and removes the
+   annotation in one write. Previously suspended components stay suspended.
+   Restore checks the operator's Deployment rollout and waits for the controller
+   to republish client and exporter endpoints before verifying credentials.
 
-The controller may rotate credentials after startup. Restore accepts a rotated
-token only if `jumpstarter.dev/legacy-token-hash` matches the SHA-256 digest of
-the decoded token in the backup. This replaces any older legacy hash. While
-the controller is suspended, credential data must match the backup exactly.
+After an interruption, stop the previous invocation, fix the reported problem
+and **rerun the same command**, even from a different machine. Restore repeats
+all checks and writes using the saved counts. If the backup CA has entered its
+renewal window, supply a corrected backup on retry. There is no automatic rollback.
+
+While suspended, credential data must match the backup exactly. After startup,
+the SHA-256 digest of the decoded backup token must match the rotated Secret's
+`jumpstarter.dev/legacy-token-hash` or, for exporter renewals,
+`jumpstarter.dev/previous-token-hash`. Restore names any unexpected changes.
 
 ### Linting changes, useful to verify the configuration files in merge requests
 ```shell

@@ -120,7 +120,7 @@ func (r *run) restoreTrust(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	js, err := r.get(ctx, kindJumpstarter, r.name)
+	js, err := r.currentTarget(ctx)
 	if err != nil {
 		return err
 	}
@@ -158,12 +158,16 @@ func (r *run) restoreTrust(ctx context.Context) error {
 		}
 	}
 	// The operator may not watch the CA Secret. Request publication even on a retry.
+	js, err = r.currentTarget(ctx)
+	if err != nil {
+		return err
+	}
 	before := js.DeepCopy()
 	if err := unstructured.SetNestedField(js.Object, time.Now().UTC().Format(time.RFC3339Nano),
 		"metadata", "annotations", "jumpstarter.dev/restore-reconcile-at"); err != nil {
 		return err
 	}
-	if err := r.c.Patch(ctx, js, client.MergeFrom(before)); err != nil {
+	if err := r.c.Patch(ctx, js, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("trigger operator reconciliation after restoring trust: %w", err)
 	}
 	if err := r.until(ctx, "restored CA issuer", func(ctx context.Context) (bool, error) {
@@ -183,7 +187,7 @@ func (r *run) leaves(ctx context.Context, reissue bool) error {
 	ca, _ := pair(r.items.find(kindSecret, r.name+"-ca"))
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
-	js, err := r.get(ctx, kindJumpstarter, r.name)
+	js, err := r.currentTarget(ctx)
 	if err != nil {
 		return err
 	}

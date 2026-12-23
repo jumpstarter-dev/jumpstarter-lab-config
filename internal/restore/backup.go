@@ -2,14 +2,16 @@ package restore
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
-	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/pbkdf2"
 	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -50,32 +52,74 @@ type Backup map[string][]byte
 
 const maxSize = 512 << 20
 
-func Open(ctx context.Context, path, key string) (Backup, error) {
-	info, err := os.Stat(path)
+func Open(path, key string) (Backup, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
 	if info.IsDir() {
 		return readDirectory(path)
 	}
-	cmd := exec.CommandContext(ctx, "openssl", "enc", "-aes-256-cbc", "-d", "-salt",
-		"-pbkdf2", "-iter", "100000", "-in", path, "-pass", "file:"+key)
-	out, err := cmd.StdoutPipe()
+	if !info.Mode().IsRegular() || info.Size() > maxSize {
+		return nil, fmt.Errorf("invalid or oversized backup file %s", path)
+	}
+	data := make([]byte, info.Size())
+	if _, err := io.ReadFull(f, data); err != nil {
+		return nil, err
+	}
+	archive, err := decrypt(data, key)
 	if err != nil {
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	return unpack(bytes.NewReader(archive))
+}
+
+// Match backup.sh's openssl enc -aes-256-cbc -salt -pbkdf2 -iter 100000 -pass file:...
+func decrypt(data []byte, keyFile string) ([]byte, error) {
+	f, err := os.Open(keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("read backup passphrase: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	line, err := bufio.NewReader(f).ReadSlice('\n')
+	if err != nil && err != io.EOF {
+		return nil, fmt.Errorf("read backup passphrase from %s: %w", keyFile, err)
+	}
+	pass := bytes.TrimRight(line, "\r\n")
+	if len(pass) == 0 {
+		return nil, fmt.Errorf("empty backup passphrase in %s", keyFile)
+	}
+
+	// OpenSSL 3 and 4 default to 8 and 16 salt bytes respectively. Only one
+	// length leaves whole CBC blocks after the header.
+	payload, ok := bytes.CutPrefix(data, []byte("Salted__"))
+	saltLen := len(payload) % aes.BlockSize
+	if saltLen == 0 {
+		saltLen = 16
+	}
+	if !ok || (saltLen != 8 && saltLen != 16) || len(payload) <= saltLen {
+		return nil, fmt.Errorf("invalid or truncated encrypted backup")
+	}
+	keyIV, err := pbkdf2.Key(sha256.New, string(pass), payload[:saltLen], 100000, 32+aes.BlockSize)
+	if err != nil {
 		return nil, err
 	}
-	b, err := unpack(out)
-	_ = out.Close()
-	if waitErr := cmd.Wait(); waitErr != nil {
-		if err != nil && err != io.EOF {
-			return nil, fmt.Errorf("decrypt/unpack backup: %w", err)
-		}
-		return nil, fmt.Errorf("backup decryption failed: %w", waitErr)
+	block, err := aes.NewCipher(keyIV[:32])
+	if err != nil {
+		return nil, err
 	}
-	return b, err
+	plain := payload[saltLen:]
+	cipher.NewCBCDecrypter(block, keyIV[32:]).CryptBlocks(plain, plain)
+	padding := int(plain[len(plain)-1])
+	if padding == 0 || padding > aes.BlockSize || !bytes.Equal(plain[len(plain)-padding:], bytes.Repeat([]byte{byte(padding)}, padding)) {
+		return nil, fmt.Errorf("backup decryption failed: wrong passphrase or corrupt archive")
+	}
+	return plain[:len(plain)-padding], nil
 }
 
 func unpack(r io.Reader) (Backup, error) {
@@ -176,9 +220,9 @@ func (i inventory) find(kind, name string) *object {
 	return nil
 }
 
-func (b Backup) decode(ns string) (inventory, string, error) {
+func (b Backup) decode(ns string) (inventory, error) {
 	if len(validation.IsDNS1123Label(ns)) > 0 {
-		return nil, "", fmt.Errorf("invalid namespace %q", ns)
+		return nil, fmt.Errorf("invalid namespace %q", ns)
 	}
 	var roots []string
 	for path := range b {
@@ -188,33 +232,30 @@ func (b Backup) decode(ns string) (inventory, string, error) {
 		}
 	}
 	if len(roots) != 1 {
-		return nil, "", fmt.Errorf("expected one backup directory for %s, found %d", ns, len(roots))
+		return nil, fmt.Errorf("expected one backup directory for %s, found %d", ns, len(roots))
 	}
 	i := inventory{}
-	hash := sha256.New()
 	for _, f := range files {
 		path := filepath.Join(roots[0], f.file+".yaml")
 		data, ok := b[path]
 		if !ok || len(bytes.TrimSpace(data)) == 0 {
-			return nil, "", fmt.Errorf("missing or empty %s", path)
+			return nil, fmt.Errorf("missing or empty %s", path)
 		}
-		_, _ = fmt.Fprintf(hash, "%s:%d:", f.file, len(data))
-		_, _ = hash.Write(data)
 		var list unstructured.UnstructuredList
 		if err := yaml.Unmarshal(data, &list); err != nil || !strings.HasSuffix(list.GetKind(), "List") {
-			return nil, "", fmt.Errorf("invalid Kubernetes list in %s", path)
+			return nil, fmt.Errorf("invalid Kubernetes list in %s", path)
 		}
 		for n := range list.Items {
 			o := &list.Items[n]
 			if o.GetNamespace() != ns || o.GetAPIVersion() != f.api || o.GetKind() != f.kind ||
 				len(validation.IsDNS1123Subdomain(o.GetName())) != 0 || i.find(f.kind, o.GetName()) != nil {
-				return nil, "", fmt.Errorf("invalid or duplicate object in %s at index %d", path, n)
+				return nil, fmt.Errorf("invalid or duplicate object in %s at index %d", path, n)
 			}
 			i[f.kind] = append(i[f.kind], o)
 		}
 	}
 	if len(i[kindJumpstarter]) != 1 {
-		return nil, "", fmt.Errorf("expected one Jumpstarter in %s", ns)
+		return nil, fmt.Errorf("expected one Jumpstarter in %s", ns)
 	}
-	return i, fmt.Sprintf("%x", hash.Sum(nil)), nil
+	return i, nil
 }

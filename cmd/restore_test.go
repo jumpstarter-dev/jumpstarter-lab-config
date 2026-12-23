@@ -10,7 +10,7 @@ import (
 )
 
 func TestConfirmRestore(t *testing.T) {
-	target := restore.State{Context: "test lab", Server: "https://example.org", Namespace: "devices"}
+	target := restore.Target{Context: "test lab", Server: "https://example.org", Namespace: "devices"}
 	for input, accept := range map[string]bool{
 		"test lab\n": true, "test lab\r\n": true,
 		"wrong\n": false, "test lab \n": false, "\n": false, "": false, "test lab": false,

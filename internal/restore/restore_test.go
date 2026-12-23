@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -63,18 +65,22 @@ func TestSignerMigration(t *testing.T) {
 	secret.SetAnnotations(map[string]string{legacyHash: "existing"})
 	live := secret.DeepCopy()
 	live.Object["data"] = map[string]any{"token": "bmV3"}
-	if retainedAsLegacy(secret, live) {
+	if verifiedRotation(secret, live) {
 		t.Fatal("accepted stale legacy hash")
 	}
 	// SHA-256 of the decoded backup token "abc".
-	live.SetAnnotations(map[string]string{legacyHash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"})
-	if !retainedAsLegacy(secret, live) {
-		t.Fatal("rejected verified rotation")
-	}
+	const hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	live.SetAnnotations(map[string]string{legacyHash: hash})
+	require.True(t, verifiedRotation(secret, live))
+	live.SetAnnotations(map[string]string{previousHash: hash})
+	user := blank(kindClient, "user", "lab")
+	secret.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(user, user.GroupVersionKind())})
+	require.False(t, verifiedRotation(secret, live), "only exporters self-renew")
+	exporter := blank(kindExporter, "board", "lab")
+	secret.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(exporter, exporter.GroupVersionKind())})
+	require.True(t, verifiedRotation(secret, live))
 	delete(live.Object, "data")
-	if retainedAsLegacy(secret, live) {
-		t.Fatal("accepted missing replacement token")
-	}
+	require.False(t, verifiedRotation(secret, live), "missing replacement token")
 }
 
 func TestGitOpsGuard(t *testing.T) {
@@ -91,15 +97,20 @@ func TestGitOpsGuard(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
+		tracking  string
 		name      string
 		automated map[string]any
 		block     bool
 	}{
-		{"managed", map[string]any{}, true},
-		{"managed", map[string]any{"selfHeal": true}, true},
-		{"managed", map[string]any{"enabled": false}, false},
-		{"missing", nil, true},
+		{"managed", "managed", map[string]any{}, true},
+		{"managed", "managed", map[string]any{"selfHeal": true}, true},
+		{"managed", "managed", map[string]any{"enabled": false}, false},
+		{"argocd_managed", "managed", nil, false},
+		{"argocd_managed", "managed", map[string]any{}, true},
+		{"other_managed", "managed", nil, true},
+		{"managed", "missing", nil, true},
 	} {
+		js.SetAnnotations(map[string]string{"argocd.argoproj.io/tracking-id": tc.tracking + ":operator.jumpstarter.dev/Jumpstarter:lab/jumpstarter"})
 		app := blank("Application", tc.name, "argocd")
 		if tc.automated != nil {
 			if err := unstructured.SetNestedMap(app.Object, tc.automated, "spec", "syncPolicy", "automated"); err != nil {
@@ -112,6 +123,181 @@ func TestGitOpsGuard(t *testing.T) {
 			t.Fatalf("unexpected decision for %+v: %v", tc, err)
 		}
 	}
+}
+
+func TestGitOpsDestinations(t *testing.T) {
+	js := blank(kindJumpstarter, "js", "lab")
+	js.SetAnnotations(map[string]string{"argocd.argoproj.io/tracking-id": "managed:operator.jumpstarter.dev/Jumpstarter:lab/js"})
+	local := blank("Application", "managed", "argocd")
+	for _, tc := range []struct {
+		server, name string
+		block        bool
+	}{
+		{"https://api.other.example:6443", "", false},
+		{"https://API.lab.example:6443/", "", true},
+		{"https://api-int.lab.example:6443", "", true},
+		{"https://kubernetes.default.svc", "", true},
+		{"https://127.0.0.1:6443", "", true},
+		{"", "alias", true},
+		{"", "", true},
+	} {
+		app := blank("Application", "managed", "elsewhere")
+		app.Object["spec"] = map[string]any{
+			"destination": map[string]any{"server": tc.server, "name": tc.name},
+			"syncPolicy":  map[string]any{"automated": map[string]any{}},
+		}
+		app.Object["status"] = map[string]any{"resources": []any{map[string]any{"kind": kindJumpstarter, "namespace": "lab", "name": "js"}}}
+		r := run{c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(local, app).Build()}
+		r.Namespace, r.Server = "lab", "https://api.lab.example:6443"
+		require.Equal(t, tc.block, r.checkGitOps(t.Context(), js) != nil, "%+v", tc)
+	}
+}
+
+func ownedBy(kind, name string, owner *object) *object {
+	o := blank(kind, name, "lab")
+	o.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(owner, owner.GroupVersionKind())})
+	return o
+}
+
+func TestSkipExporterSets(t *testing.T) {
+	ctx := t.Context()
+	set := blank("ExporterSet", "qemu", "lab")
+	set.SetAPIVersion("virtualtarget.jumpstarter.dev/v1alpha1")
+	set.SetUID("pool")
+	member := ownedBy(kindExporter, "board-2", set)
+	member.SetUID("ephemeral")
+	member.Object["status"] = map[string]any{"leaseRef": map[string]any{"name": "assigned"}}
+	assigned := blank(kindLease, "assigned", "lab")
+	assigned.Object["status"] = map[string]any{"exporterRef": map[string]any{"name": member.GetName()}}
+	pinned := blank(kindLease, "pinned", "lab")
+	pinned.Object["spec"] = map[string]any{"exporterRef": map[string]any{"name": "target-member"}}
+	pending := blank(kindLease, "pending", "lab")
+	pending.Object["status"] = map[string]any{"exporterSetRef": map[string]any{"name": set.GetName()}}
+	selector := blank(kindLease, "selector", "lab")
+	selector.Object["spec"] = map[string]any{"selector": map[string]any{"matchLabels": map[string]any{exporterSetLabel: "qemu"}}}
+	liveMember := ownedBy(kindExporter, "target-member", set)
+	standalone := blank(kindExporter, "board-1", "lab")
+	standalone.SetUID("standalone")
+	standalone.Object["status"] = map[string]any{"leaseRef": map[string]any{"name": "keep"}}
+	keep := ownedBy(kindLease, "keep", standalone)
+	keep.Object["status"] = map[string]any{"exporterRef": map[string]any{"name": standalone.GetName()}}
+	credential := ownedBy(kindSecret, "board-1-exporter", standalone)
+	js := blank(kindJumpstarter, "js", "lab")
+	js.SetUID("target")
+	dep := ownedBy("Deployment", "js-controller", js)
+	dep.Object["spec"] = map[string]any{"replicas": int64(0)}
+	existing := blank(kindExporter, "board-1", "lab")
+	existing.SetUID("target-board")
+	r := run{name: "js", out: &bytes.Buffer{}, items: inventory{
+		kindExporter: {member, standalone, blank(kindExporter, "target-member", "lab")},
+		kindSecret:   {ownedBy(kindSecret, "token", member), credential, ownedBy(kindSecret, "config", member)},
+		kindLease:    {assigned, pinned, pending, selector, ownedBy(kindLease, "by-owner", member), keep},
+	}, c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithStatusSubresource(existing, keep).
+		WithObjects(blank("Namespace", "lab", ""), js, dep, existing, liveMember).Build()}
+	r.Namespace = "lab"
+	require.NoError(t, r.loadTarget(ctx))
+	require.NoError(t, r.planResources(ctx))
+	require.Equal(t, []*object{standalone}, r.items[kindExporter])
+	require.Equal(t, []*object{credential}, r.items[kindSecret])
+	require.Equal(t, []*object{keep}, r.items[kindLease])
+	require.NoError(t, r.suspend(ctx))
+	require.NoError(t, r.resources(ctx))
+	require.NoError(t, r.verifyResources(ctx, true))
+	live, err := r.inventory(ctx, kindExporter, kindSecret, kindLease)
+	require.NoError(t, err)
+	require.Len(t, live[kindExporter], 2)
+	require.Equal(t, liveMember.GetOwnerReferences(), live.find(kindExporter, "target-member").GetOwnerReferences())
+	require.Len(t, live[kindSecret], 1)
+	require.Len(t, live[kindLease], 1)
+
+	// A missing owner outside the skipped set is still an invalid backup.
+	r.items[kindSecret] = append(r.items[kindSecret], ownedBy(kindSecret, "orphan", blank(kindExporter, "missing", "lab")))
+	require.ErrorContains(t, r.validateResources(), "inconsistent owner Exporter/missing")
+}
+
+func TestKeepActiveTargetLease(t *testing.T) {
+	lease := func(name, board string, ended bool) *object {
+		l := blank(kindLease, name, "lab")
+		l.Object["status"] = map[string]any{"exporterRef": map[string]any{"name": board}, "ended": ended}
+		return l
+	}
+	existing := lease("same", "other", false)
+	ended := lease("finished", "free", true)
+	active := lease("in-use", "board", false)
+	exporter := blank(kindExporter, "board", "lab")
+	exporter.Object["status"] = map[string]any{
+		"leaseRef":   map[string]any{"name": "obsolete"},
+		"leaseHooks": map[string]any{"leaseUID": "obsolete"},
+	}
+	pinned := blank(kindLease, "pinned", "lab")
+	pinned.Object["spec"] = map[string]any{"exporterRef": map[string]any{"name": "board"}}
+	free := lease("available", "free", false)
+	target := blank(kindExporter, "board", "lab")
+	target.Object["status"] = map[string]any{"leaseHooks": map[string]any{"leaseUID": "running"}}
+	r := run{items: inventory{
+		kindExporter: {exporter},
+		kindLease:    {lease("obsolete", "board", false), existing, pinned, free},
+	}}
+	require.NoError(t, r.protectLeases(inventory{kindLease: {active, ended, existing}, kindExporter: {target}}))
+	require.Equal(t, []*object{existing, free}, r.items[kindLease])
+	require.Equal(t, "in-use", value(exporter, "status", "leaseRef", "name"))
+	require.Equal(t, "running", value(exporter, "status", "leaseHooks", "leaseUID"))
+}
+
+func TestRestoreClearsEndpointBeforeReconciliation(t *testing.T) {
+	for _, kind := range []string{kindClient, kindExporter} {
+		src := blank(kind, "board", "lab")
+		src.SetUID("source")
+		src.Object["status"] = map[string]any{"endpoint": "same:443", "credential": map[string]any{"name": "keep"}}
+		existing := src.DeepCopy()
+		existing.SetUID("target")
+		r := run{items: inventory{kind: {src}}, c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).
+			WithStatusSubresource(existing).WithObjects(existing).Build()}
+		r.Namespace = "lab"
+		require.NoError(t, r.put(t.Context(), src, true))
+		got, err := r.get(t.Context(), kind, "board")
+		require.NoError(t, err)
+		require.Empty(t, value(got, "status", "endpoint"))
+		require.Equal(t, "keep", value(got, "status", "credential", "name"))
+		require.Equal(t, "same:443", value(src, "status", "endpoint"))
+		require.NoError(t, r.verifyResources(t.Context(), true))
+	}
+}
+
+func TestCredentialChecks(t *testing.T) {
+	ctx := t.Context()
+	src := blank(kindExporter, "board", "lab")
+	src.SetUID("source")
+	target := clean(src)
+	target.SetUID("target")
+	token := ownedBy(kindSecret, "board-exporter", src)
+	token.Object["data"] = map[string]any{"token": "YWJj"}
+	other := ownedBy(kindSecret, "board-exporter", src) // stale UID
+	other.Object["data"] = map[string]any{"token": "bmV3"}
+	r := run{items: inventory{kindExporter: {src}, kindSecret: {token}},
+		c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(target, other).Build()}
+	r.Namespace = "lab"
+	require.ErrorContains(t, r.planResources(ctx), "wrong owner on Secret/board-exporter")
+	require.ErrorContains(t, r.put(ctx, token, false), "wrong owner on Secret/board-exporter")
+	current, err := r.get(ctx, kindSecret, token.GetName())
+	require.NoError(t, err)
+	require.Equal(t, "bmV3", value(current, "data", "token"))
+	current.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(target, target.GroupVersionKind())})
+	current.SetAnnotations(map[string]string{previousHash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"})
+	require.NoError(t, r.c.Update(ctx, current))
+	require.NoError(t, r.planResources(ctx))
+	require.ErrorContains(t, r.verifyResources(ctx, true), "Secret/board-exporter")
+	require.NoError(t, r.verifyResources(ctx, false))
+}
+
+func TestPolicyRulesVerified(t *testing.T) {
+	policy := blank(kindExporterAccessPolicy, "users", "lab")
+	target := policy.DeepCopy()
+	target.Object["spec"] = map[string]any{"policies": []any{map[string]any{"spotAccess": true}}}
+	r := run{items: inventory{kindExporterAccessPolicy: {policy}},
+		c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(target).Build()}
+	r.Namespace = "lab"
+	require.ErrorContains(t, r.verifyResources(t.Context(), true), "spec differs")
 }
 
 func TestIdentityAndOwnership(t *testing.T) {
@@ -212,29 +398,125 @@ func TestArchive(t *testing.T) {
 	}
 }
 
-func TestCheckpointKeepsOriginalCounts(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.yaml")
-	r := run{Options: Options{StateFile: path, State: State{Context: "lab", Server: "server", Namespace: "lab", NamespaceUID: "uid", Path: "backup", Digest: "hash", Controller: 1, Routers: 2, Next: "prepare"}}}
-	if err := r.save(); err != nil {
-		t.Fatal(err)
+func TestOpenEncryptedBackup(t *testing.T) {
+	dir := t.TempDir()
+	path, key := filepath.Join(dir, "backup.enc"), filepath.Join(dir, "passphrase")
+	require.NoError(t, os.WriteFile(key, []byte("test backup\nignored\n"), 0600))
+	// OpenSSL enc -aes-256-cbc -salt -pbkdf2 -iter 100000 with 8- and
+	// 16-byte salts, encrypting a tar.gz with a single clients.yaml file.
+	for _, encoded := range []string{
+		"U2FsdGVkX18bgKI9eBaxl9WH7P9wsLrW+bO8cm3L0PDPjvIYCW7wXusL3cJ84GwHDM1JIU1W2v9mISNG2OacJzBuu6u560PL" +
+			"6WlWS1GfRBP9+nJSxIQuKhEKOfy87/4g9QMdjosb6+/bzh8jwOyDBdpO5Tq22OXb7PWi+VJlhmBEeiaHvTr4Px5iaerESoKs",
+		"U2FsdGVkX19+F+KbK9sDm0x8n8EF+zOJOeIVMTpP3nO59Y30WOeU4h2qqUo2eGazgw4JULspgexCbdn3pppsMHBfq4w/N27I" +
+			"kGbZhNLhfq6KhWFrC+GQF9bBJ0zS5nphbMUZanjfj2IiGnsjJ4A5G1pbmhngJDL+5RNIHcT29GqFy+716FUIoPdcmZbaR5h4fNAcG9jqeWA=",
+	} {
+		data, err := base64.StdEncoding.DecodeString(encoded)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, data, 0600))
+		b, err := Open(path, key)
+		require.NoError(t, err)
+		require.Equal(t, "{}", string(b["snapshot/lab/clients.yaml"]))
+		_, err = decrypt(data[:len(data)-1], key)
+		require.Error(t, err)
 	}
-	second := run{Options: Options{StateFile: path}}
-	if err := second.save(); err == nil {
-		t.Fatal("overwrote original counts")
+	_, err := Open(path, key+".missing")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, err, "passphrase.missing")
+	require.NoError(t, os.WriteFile(key, []byte("wrong"), 0600))
+	_, err = Open(path, key)
+	require.ErrorContains(t, err, "decryption failed")
+}
+
+func TestRetryKeepsOriginalCounts(t *testing.T) {
+	ctx := t.Context()
+	for _, existing := range []bool{false, true} {
+		ns := blank("Namespace", "lab", "")
+		src := blank(kindJumpstarter, "js", "lab")
+		src.SetUID("source")
+		require.NoError(t, setReplicas(src, 1, 2))
+		builder := fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(ns)
+		controller, routers := int64(1), int64(2)
+		if existing {
+			js := src.DeepCopy()
+			js.SetUID("live")
+			controller, routers = 0, 4 // preserve an intentionally suspended controller
+			require.NoError(t, setReplicas(js, controller, routers))
+			builder.WithObjects(js)
+		}
+		c := builder.Build()
+		load := func() *run {
+			r := &run{c: c, items: inventory{kindJumpstarter: {src}}, name: "js"}
+			r.Namespace = "lab"
+			require.NoError(t, r.loadTarget(ctx))
+			require.Equal(t, controller, r.Controller)
+			require.Equal(t, routers, r.Routers)
+			return r
+		}
+		first, stale := load(), load()
+		require.NoError(t, first.suspend(ctx))
+		require.Error(t, stale.suspend(ctx), "two confirmations based on the same preflight")
+		js, err := first.currentTarget(ctx)
+		require.NoError(t, err)
+		require.NotEmpty(t, js.GetAnnotations()[restoreReplicas])
+		require.Zero(t, replicas(js, "controller", -1))
+		require.Zero(t, replicas(js, "routers", -1))
+		require.NoError(t, first.scale(ctx, js, 0, routers, js.GetAnnotations()[restoreReplicas]))
+
+		// Interrupt after routers start and retry from a new process.
+		retry := load()
+		require.NoError(t, retry.suspend(ctx))
+		_, err = first.currentTarget(ctx)
+		require.ErrorContains(t, err, "restore attempt changed")
+		js, err = retry.currentTarget(ctx)
+		require.NoError(t, err)
+		require.NoError(t, retry.scale(ctx, js, retry.Controller, retry.Routers, ""))
+		done := load()
+		require.NotContains(t, done.js.GetAnnotations(), restoreReplicas)
 	}
-	r.Next = "resources"
-	if err := r.save(); err != nil {
-		t.Fatal(err)
+}
+
+func TestRejectInvalidSuspension(t *testing.T) {
+	for _, tc := range []struct {
+		marker     string
+		controller int64
+		want       string
+	}{
+		{`{`, 0, "invalid jumpstarter.dev/restore-replicas"},
+		{`{"controller":0}`, 0, "invalid restore replica counts"},
+		{`{"controller":1,"routers":-1}`, 0, "invalid restore replica counts"},
+		{`{"controller":1,"routers":3}`, 1, "replicas changed"},
+	} {
+		js := blank(kindJumpstarter, "js", "lab")
+		js.SetAnnotations(map[string]string{restoreReplicas: tc.marker})
+		require.NoError(t, setReplicas(js, tc.controller, 0))
+		r := run{name: "js", c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(blank("Namespace", "lab", ""), js).Build()}
+		r.Namespace = "lab"
+		require.ErrorContains(t, r.loadTarget(t.Context()), tc.want)
 	}
-	s, err := ReadState(path)
-	if err != nil || s != r.State {
-		t.Fatalf("resume: %+v %v", s, err)
-	}
-	r.Next = "done"
-	if err := r.save(); err != nil {
-		t.Fatal(err)
-	}
-	if err := second.save(); err != nil {
-		t.Fatalf("could not reuse checkpoint path after completion: %v", err)
+}
+
+func TestRejectReplacementJumpstarter(t *testing.T) {
+	original := blank(kindJumpstarter, "js", "lab")
+	original.SetUID("original")
+	replacement := original.DeepCopy()
+	replacement.SetUID("replacement")
+	r := run{name: "js", js: original, c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(replacement).Build()}
+	r.Namespace = "lab"
+	_, err := r.currentTarget(t.Context())
+	require.ErrorContains(t, err, "target Jumpstarter")
+}
+
+func TestDeploymentReadiness(t *testing.T) {
+	d := blank("Deployment", "js-controller", "lab")
+	d.SetGeneration(2)
+	d.Object["spec"] = map[string]any{"replicas": int64(2)}
+	status := map[string]any{"observedGeneration": int64(2), "replicas": int64(2), "readyReplicas": int64(2), "updatedReplicas": int64(2)}
+	d.Object["status"] = status
+	require.True(t, deploymentReady(d, 2))
+	require.False(t, deploymentReady(d, 3))
+	for k := range status {
+		status[k] = int64(1)
+		require.False(t, deploymentReady(d, 2), "stale %s", k)
+		status[k] = int64(2)
 	}
 }

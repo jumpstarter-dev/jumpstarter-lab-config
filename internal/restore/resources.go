@@ -5,7 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
+	"maps"
+	"net"
+	"net/url"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 
@@ -60,6 +64,134 @@ func (r *run) list(ctx context.Context, kind string) ([]object, error) {
 	return l.Items, err
 }
 
+func (r *run) inventory(ctx context.Context, kinds ...string) (inventory, error) {
+	live := inventory{}
+	for _, kind := range kinds {
+		list, err := r.list(ctx, kind)
+		if err != nil {
+			return nil, err
+		}
+		live[kind] = make([]*object, len(list))
+		for i := range list {
+			live[kind][i] = &list[i]
+		}
+	}
+	return live, nil
+}
+
+const exporterSetLabel = "exporterset.jumpstarter.dev/name"
+
+func belongsToSet(o *object, members map[string]bool) bool {
+	if o.GetLabels()[exporterSetLabel] != "" {
+		return true
+	}
+	for _, ref := range o.GetOwnerReferences() {
+		if ref.Kind == "ExporterSet" || ref.Kind == kindExporter && members[ref.Name] {
+			return true
+		}
+	}
+	return o.GetKind() == kindLease && (members[value(o, "status", "exporterRef", "name")] ||
+		members[value(o, "spec", "exporterRef", "name")] || value(o, "status", "exporterSetRef", "name") != "" ||
+		value(o, "spec", "selector", "matchLabels", exporterSetLabel) != "")
+}
+
+// ExporterSets provision their own members. Exclude the whole relationship
+// before validating owners or planning writes, including target name collisions.
+func (r *run) skipExporterSets(live inventory) {
+	skip := map[string]map[string]bool{kindExporter: {}, kindSecret: {}, kindLease: {}}
+	// Discover members on both sides before following their dependents.
+	for _, kind := range []string{kindExporter, kindSecret, kindLease} {
+		for _, items := range []inventory{r.items, live} {
+			for _, o := range items[kind] {
+				if !belongsToSet(o, skip[kindExporter]) {
+					continue
+				}
+				skip[kind][o.GetName()] = true
+				if kind == kindExporter {
+					skip[kindSecret][value(o, "status", "credential", "name")] = true
+					skip[kindLease][value(o, "status", "leaseRef", "name")] = true
+				}
+			}
+		}
+		before := len(r.items[kind])
+		r.items[kind] = slices.DeleteFunc(r.items[kind], func(o *object) bool { return skip[kind][o.GetName()] })
+		if n := before - len(r.items[kind]); n > 0 {
+			r.log("Skipping %d %s objects associated with ExporterSets", n, kind)
+		}
+	}
+}
+
+// Lease status is authoritative: the controller may not have copied the
+// assignment to the exporter yet. Read it after suspension (or during dry run).
+func (r *run) protectLeases(live inventory) error {
+	busy := map[string]string{}
+	for _, lease := range live[kindLease] {
+		exporter := value(lease, "status", "exporterRef", "name")
+		ended, _, _ := unstructured.NestedBool(lease.Object, "status", "ended")
+		if exporter != "" && !ended && lease.GetLabels()["jumpstarter.dev/lease-ended"] != "true" &&
+			r.items.find(kindLease, lease.GetName()) == nil {
+			busy[exporter] = lease.GetName()
+		}
+	}
+	r.items[kindLease] = slices.DeleteFunc(r.items[kindLease], func(l *object) bool {
+		exporter := value(l, "status", "exporterRef", "name")
+		if exporter == "" {
+			exporter = value(l, "spec", "exporterRef", "name")
+		}
+		if active := busy[exporter]; active != "" {
+			r.log("Skipping Lease/%s: Exporter/%s has active target Lease/%s", l.GetName(), exporter, active)
+			return true
+		}
+		return false
+	})
+	for _, e := range r.items[kindExporter] {
+		active := busy[e.GetName()]
+		if active == "" {
+			continue
+		}
+		if err := unstructured.SetNestedField(e.Object, active, "status", "leaseRef", "name"); err != nil {
+			return err
+		}
+		// Hook progress belongs to the running lease, not the skipped one.
+		unstructured.RemoveNestedField(e.Object, "status", "leaseHooks")
+		target := live.find(kindExporter, e.GetName())
+		if target == nil {
+			continue
+		}
+		if hooks, ok, _ := unstructured.NestedMap(target.Object, "status", "leaseHooks"); ok {
+			if err := unstructured.SetNestedMap(e.Object, hooks, "status", "leaseHooks"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *run) planResources(ctx context.Context) error {
+	live, err := r.inventory(ctx, kindClient, kindExporter, kindSecret, kindLease)
+	if err != nil {
+		return err
+	}
+	r.skipExporterSets(live)
+	r.items[kindSecret] = slices.DeleteFunc(r.items[kindSecret], func(s *object) bool {
+		return !credential(s) && !r.trustSecret(s.GetName())
+	})
+	if err := r.validateResources(); err != nil {
+		return err
+	}
+	for _, src := range r.items[kindSecret] {
+		if s := live.find(kindSecret, src.GetName()); s != nil && (credential(src) || credential(s)) {
+			if err := live.checkCredential(src, s); err != nil {
+				return err
+			}
+		}
+	}
+	if r.DryRun {
+		return r.protectLeases(live)
+	}
+	return nil
+}
+
 const migrated = "jumpstarter.dev/migrated-uid"
 
 func clean(src *object) *object {
@@ -98,10 +230,72 @@ func (r *run) owners(ctx context.Context, src *object) ([]metav1.OwnerReference,
 		if owner.GetAPIVersion() != ref.APIVersion || owner.GetDeletionTimestamp() != nil {
 			return nil, fmt.Errorf("invalid target owner %s/%s", ref.Kind, ref.Name)
 		}
+		if ref.Kind == kindExporter && belongsToSet(owner, nil) {
+			return nil, fmt.Errorf("target Exporter/%s now belongs to an ExporterSet", ref.Name)
+		}
 		ref.UID = owner.GetUID()
 		refs = append(refs, ref)
 	}
 	return refs, nil
+}
+
+func checkCredentialOwner(secret *object, want *metav1.OwnerReference) error {
+	got := metav1.GetControllerOf(secret)
+	if want == nil || got == nil || want.UID == "" || want.UID != got.UID || want.Kind != got.Kind ||
+		want.Name != got.Name || want.APIVersion != got.APIVersion {
+		return fmt.Errorf("wrong owner on Secret/%s", secret.GetName())
+	}
+	return nil
+}
+
+func (live inventory) checkCredential(src, secret *object) error {
+	ref := metav1.GetControllerOf(src)
+	if ref != nil {
+		owner := live.find(ref.Kind, ref.Name)
+		if owner == nil || owner.GetDeletionTimestamp() != nil {
+			return fmt.Errorf("missing target owner %s/%s for Secret/%s", ref.Kind, ref.Name, secret.GetName())
+		}
+		ref.UID = owner.GetUID()
+	}
+	return checkCredentialOwner(secret, ref)
+}
+
+func prepareUpdate(o, current *object) error {
+	if current.GetDeletionTimestamp() != nil {
+		return fmt.Errorf("target is terminating")
+	}
+	if o.GetKind() == kindExporter && belongsToSet(current, nil) {
+		return fmt.Errorf("target exporter now belongs to an ExporterSet")
+	}
+	if o.GetKind() == kindSecret {
+		if credential(o) || credential(current) {
+			if err := checkCredentialOwner(current, metav1.GetControllerOf(o)); err != nil {
+				return err
+			}
+		} else if len(o.GetOwnerReferences()) == 0 {
+			o.SetOwnerReferences(current.GetOwnerReferences())
+		}
+	}
+	o.SetUID(current.GetUID())
+	o.SetResourceVersion(current.GetResourceVersion())
+	o.SetFinalizers(current.GetFinalizers())
+	if tracking := current.GetAnnotations()["argocd.argoproj.io/tracking-id"]; tracking != "" {
+		return unstructured.SetNestedField(o.Object, tracking, "metadata", "annotations", "argocd.argoproj.io/tracking-id")
+	}
+	return nil
+}
+
+// The controller publishes endpoint only after reconciling the credential.
+// Clear it even if the target uses the same endpoint as the backup.
+func restoredStatus(src *object) any {
+	if src.GetKind() == kindClient || src.GetKind() == kindExporter {
+		if status, ok := src.Object["status"].(map[string]any); ok {
+			s := maps.Clone(status)
+			delete(s, "endpoint")
+			return s
+		}
+	}
+	return src.Object["status"]
 }
 
 // The target API assigns UIDs. Only token subjects use the historical identity.
@@ -111,31 +305,17 @@ func (r *run) put(ctx context.Context, src *object, status bool) error {
 	if err != nil {
 		return err
 	}
+	o.SetOwnerReferences(refs)
 	current, err := r.get(ctx, o.GetKind(), o.GetName())
 	create := apierrors.IsNotFound(err)
 	if !create && err != nil {
 		return err
 	}
 	if !create {
-		if current.GetDeletionTimestamp() != nil {
-			return fmt.Errorf("target is terminating")
-		}
-		o.SetUID(current.GetUID())
-		o.SetResourceVersion(current.GetResourceVersion())
-		o.SetFinalizers(current.GetFinalizers())
-		if len(refs) == 0 && o.GetKind() == kindSecret {
-			refs = current.GetOwnerReferences()
-		}
-		if tracking := current.GetAnnotations()["argocd.argoproj.io/tracking-id"]; tracking != "" {
-			a := o.GetAnnotations()
-			if a == nil {
-				a = map[string]string{}
-			}
-			a["argocd.argoproj.io/tracking-id"] = tracking
-			o.SetAnnotations(a)
+		if err := prepareUpdate(o, current); err != nil {
+			return err
 		}
 	}
-	o.SetOwnerReferences(refs)
 	if r.Verbose || (o.GetKind() == kindSecret && r.trustSecret(o.GetName())) {
 		action := "Updating"
 		if create {
@@ -162,7 +342,7 @@ func (r *run) put(ctx context.Context, src *object, status bool) error {
 		return err
 	}
 	if status {
-		if s, ok := src.Object["status"]; ok {
+		if s := restoredStatus(src); s != nil {
 			o.Object["status"] = s
 		} else {
 			delete(o.Object, "status")
@@ -172,16 +352,12 @@ func (r *run) put(ctx context.Context, src *object, status bool) error {
 	return nil
 }
 
-func (r *run) credential(s *object) bool {
-	for _, ref := range s.GetOwnerReferences() {
-		if ref.Kind == kindClient || ref.Kind == kindExporter {
-			return true
-		}
-	}
-	return false
+func credential(s *object) bool {
+	ref := metav1.GetControllerOf(s)
+	return ref != nil && (ref.Kind == kindClient || ref.Kind == kindExporter)
 }
 
-func (r *run) validate() error {
+func (r *run) validateResources() error {
 	for _, kind := range []string{kindClient, kindExporter} {
 		for _, o := range r.items[kind] {
 			if o.GetUID() == "" && o.GetAnnotations()[migrated] == "" {
@@ -216,9 +392,6 @@ func (r *run) validate() error {
 	}
 	for _, kind := range []string{kindSecret, kindClient, kindExporter, kindLease, kindExporterAccessPolicy, kindIssuer, kindCertificate} {
 		for _, o := range r.items[kind] {
-			if kind == kindSecret && !r.credential(o) && !r.trustSecret(o.GetName()) {
-				continue
-			}
 			for _, ref := range o.GetOwnerReferences() {
 				if kind == kindLease && ref.Kind == kindExporter {
 					continue
@@ -230,12 +403,17 @@ func (r *run) validate() error {
 			}
 		}
 	}
-	return r.validateTrust()
+	return nil
 }
 
 func (r *run) resources(ctx context.Context) error {
 	r.section("Restoring application state with services suspended")
-	if err := r.verifyTrust(ctx); err != nil {
+	live, err := r.inventory(ctx, kindExporter, kindLease)
+	if err != nil {
+		return err
+	}
+	r.skipExporterSets(live)
+	if err := r.protectLeases(live); err != nil {
 		return err
 	}
 	for _, kind := range []string{kindClient, kindExporter, kindExporterAccessPolicy, kindSecret, kindLease} {
@@ -246,7 +424,7 @@ func (r *run) resources(ctx context.Context) error {
 		if kind == kindSecret {
 			objects = nil
 			for _, s := range r.items[kind] {
-				if r.credential(s) {
+				if credential(s) {
 					objects = append(objects, s)
 				}
 			}
@@ -282,15 +460,24 @@ func (r *run) resources(ctx context.Context) error {
 	return r.stopped(ctx)
 }
 
-const legacyHash = "jumpstarter.dev/legacy-token-hash"
+const (
+	legacyHash   = "jumpstarter.dev/legacy-token-hash"
+	previousHash = "jumpstarter.dev/previous-token-hash"
+)
 
-func retainedAsLegacy(src, live *object) bool {
+func verifiedRotation(src, live *object) bool {
 	current := value(live, "data", "token")
 	if current == "" || current == value(src, "data", "token") {
 		return false
 	}
 	token, err := base64.StdEncoding.DecodeString(value(src, "data", "token"))
-	return err == nil && len(token) > 0 && live.GetAnnotations()[legacyHash] == fmt.Sprintf("%x", sha256.Sum256(token))
+	if err != nil || len(token) == 0 {
+		return false
+	}
+	hash := fmt.Sprintf("%x", sha256.Sum256(token))
+	annotations := live.GetAnnotations()
+	owner := metav1.GetControllerOf(src)
+	return annotations[legacyHash] == hash || owner != nil && owner.Kind == kindExporter && annotations[previousHash] == hash
 }
 
 func verifyLease(src, live *object, suspended bool) error {
@@ -305,19 +492,17 @@ func verifyLease(src, live *object, suspended bool) error {
 
 // Check the server's stored objects, including /status, before enabling reconciliation.
 func (r *run) verifyResources(ctx context.Context, suspended bool) error {
-	r.log("Verifying restored identities, credentials, ownership and leases")
-	live := inventory{}
-	var rotated, changed int
-	for _, kind := range []string{kindClient, kindExporter, kindLease, kindExporterAccessPolicy, kindSecret} {
-		list, err := r.list(ctx, kind)
-		if err != nil {
-			return err
-		}
-		for i := range list {
-			live[kind] = append(live[kind], &list[i])
-		}
+	r.log("Verifying restored identities, credentials, ownership, leases and policies")
+	kinds := []string{kindClient, kindExporter, kindLease, kindExporterAccessPolicy, kindSecret}
+	live, err := r.inventory(ctx, kinds...)
+	if err != nil {
+		return err
+	}
+	var rotated int
+	var changed []string
+	for _, kind := range kinds {
 		for _, src := range r.items[kind] {
-			if kind == kindSecret && !r.credential(src) {
+			if kind == kindSecret && !credential(src) {
 				continue
 			}
 			name := src.GetName()
@@ -331,38 +516,55 @@ func (r *run) verifyResources(ctx context.Context, suspended bool) error {
 					return fmt.Errorf("migration identity changed on %s/%s", kind, name)
 				}
 			case kindSecret:
+				if err := live.checkCredential(src, o); err != nil {
+					return err
+				}
 				if !reflect.DeepEqual(o.Object["data"], src.Object["data"]) {
-					if !suspended && retainedAsLegacy(src, o) {
+					if !suspended && verifiedRotation(src, o) {
 						rotated++
 					} else {
-						changed++
+						changed = append(changed, "Secret/"+name)
 					}
 				}
-				for _, ref := range src.GetOwnerReferences() {
-					if ref.Kind == kindClient || ref.Kind == kindExporter {
-						owner := live.find(ref.Kind, ref.Name)
-						if owner == nil || !metav1.IsControlledBy(o, owner) {
-							return fmt.Errorf("wrong owner on Secret/%s", name)
-						}
-					}
+			case kindExporterAccessPolicy:
+				if !reflect.DeepEqual(o.Object["spec"], src.Object["spec"]) {
+					return fmt.Errorf("spec differs from backup for %s/%s", kind, name)
 				}
 			case kindLease:
 				if err := verifyLease(src, o, suspended); err != nil {
 					return err
 				}
 			}
-			if suspended && (kind == kindClient || kind == kindExporter || kind == kindLease) && !reflect.DeepEqual(o.Object["status"], src.Object["status"]) {
+			if suspended && (kind == kindClient || kind == kindExporter || kind == kindLease) && !reflect.DeepEqual(o.Object["status"], restoredStatus(src)) {
 				return fmt.Errorf("status differs from backup for %s/%s", kind, name)
 			}
 		}
 	}
 	if rotated > 0 {
-		r.log("Verified legacy token hashes for %d rotated credentials", rotated)
+		r.log("Verified token hashes for %d rotated credentials", rotated)
 	}
-	if changed > 0 {
-		return fmt.Errorf("credential verification: %d unexpected token changes", changed)
+	if len(changed) > 0 {
+		return fmt.Errorf("credential verification: unexpected token changes in %s", strings.Join(changed, ", "))
 	}
 	return nil
+}
+
+// Only compare explicit API hosts. Named destinations, in-cluster aliases
+// and local proxies may still point to the target.
+func clusterHost(server string) string {
+	u, err := url.Parse(server)
+	if err != nil || u.Scheme != "https" || u.User != nil || strings.Trim(u.Path, "/") != "" {
+		return ""
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if !strings.Contains(host, ".") || net.ParseIP(host) != nil || host == "kubernetes.default" || strings.HasPrefix(host, "kubernetes.default.svc") {
+		return ""
+	}
+	// OpenShift exposes the same API through internal and external DNS.
+	if domain, ok := strings.CutPrefix(host, "api-int."); ok {
+		return "api." + domain
+	}
+	return host
 }
 
 func (r *run) checkGitOps(ctx context.Context, js *object) error {
@@ -374,10 +576,16 @@ func (r *run) checkGitOps(ctx context.Context, js *object) error {
 		}
 		return fmt.Errorf("cannot verify Argo CD applications: %w", err)
 	}
-	tracking := strings.Split(js.GetAnnotations()["argocd.argoproj.io/tracking-id"], ":")[0]
+	tracking, _, _ := strings.Cut(js.GetAnnotations()["argocd.argoproj.io/tracking-id"], ":")
 	found := tracking == ""
+	target := clusterHost(r.Server)
 	for _, app := range apps {
-		matches := tracking == app.GetName()
+		dest := clusterHost(value(&app, "spec", "destination", "server"))
+		if target != "" && dest != "" && dest != target && value(&app, "spec", "destination", "name") == "" {
+			continue
+		}
+		// Argo CD prefixes Applications outside its own namespace.
+		matches := tracking == app.GetName() || tracking == app.GetNamespace()+"_"+app.GetName()
 		found = found || matches
 		resources, _, _ := unstructured.NestedSlice(app.Object, "status", "resources")
 		for _, item := range resources {

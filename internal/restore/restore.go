@@ -3,11 +3,11 @@ package restore
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
-	"slices"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -17,39 +17,31 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/yaml"
 )
 
-const (
-	PhaseAll     = "all"
-	phasePrepare = "prepare"
-	phaseDone    = "done"
-)
-
-type State struct {
-	Context      string `json:"context"`
-	Server       string `json:"server"`
-	Namespace    string `json:"namespace"`
-	NamespaceUID string `json:"namespaceUID"`
-	Path         string `json:"path"`
-	Digest       string `json:"sha256"`
-	Existed      bool   `json:"existed"`
-	Controller   int64  `json:"controllerReplicas"`
-	Routers      int64  `json:"routerReplicas"`
-	Next         string `json:"next"`
+type Target struct {
+	Context, Server, Namespace string
 }
 
 type Options struct {
-	State
-	StateFile, Phase  string
-	DryRun, Resume    bool
-	Verbose, Progress bool
-	Confirm           func(State) error
+	Target
+	DryRun, Verbose, Progress bool
+	Confirm                   func(Target) error
+}
+
+const restoreReplicas = "jumpstarter.dev/restore-replicas"
+
+type suspension struct {
+	Controller int64  `json:"controller"`
+	Routers    int64  `json:"routers"`
+	Attempt    string `json:"attempt"`
 }
 
 type run struct {
 	Options
+	suspension
 	c         client.Client
+	js        *object
 	items     inventory
 	out       io.Writer
 	logMu     sync.Mutex
@@ -95,60 +87,6 @@ func (r *run) progress(label string, done, total int) {
 	}
 }
 
-func ReadState(path string) (State, error) {
-	var s State
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return s, err
-	}
-	err = yaml.UnmarshalStrict(data, &s)
-	if err == nil && (s.Context == "" || s.Server == "" || s.NamespaceUID == "" || s.Digest == "" || s.Path == "") {
-		err = fmt.Errorf("incomplete restore state")
-	}
-	return s, err
-}
-
-func (r *run) save() error {
-	data, err := yaml.Marshal(r.State)
-	if err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(r.StateFile), ".restore-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(f.Name()) }()
-	_, err = f.Write(data)
-	if err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if !r.Resume {
-		// Exclusive creation prevents losing the original counts on a second run.
-		if err := os.Link(f.Name(), r.StateFile); err != nil {
-			return fmt.Errorf("create state (use --resume for an existing restore): %w", err)
-		}
-		r.Resume = true
-		return nil
-	}
-	if err := os.Rename(f.Name(), r.StateFile); err != nil {
-		return err
-	}
-	// Persist completion first so a cleanup failure never leaves a resumable phase.
-	if r.Next == phaseDone {
-		if err := os.Remove(r.StateFile); err != nil {
-			r.log("Warning: could not remove completed checkpoint: %v", err)
-		}
-	}
-	return nil
-}
-
 func replicas(js *object, component string, fallback int64) int64 {
 	n, ok, _ := unstructured.NestedInt64(js.Object, "spec", component, "replicas")
 	if !ok {
@@ -158,7 +96,7 @@ func replicas(js *object, component string, fallback int64) int64 {
 }
 
 func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Writer) error {
-	items, digest, err := b.decode(opts.Namespace)
+	items, err := b.decode(opts.Namespace)
 	if err != nil {
 		return err
 	}
@@ -170,27 +108,16 @@ func Run(ctx context.Context, c client.Client, b Backup, opts Options, out io.Wr
 			_, _ = fmt.Fprintln(out)
 		}
 	}()
-	if err := r.preflight(ctx, digest); err != nil {
+	if err := r.preflight(ctx); err != nil {
 		return err
 	}
 	return r.runPhases(ctx)
 }
 
-func (r *run) preflight(ctx context.Context, digest string) error {
-	if r.Verbose {
-		r.log("Checking backup relationships, credentials and CA")
-	}
-	if err := r.validate(); err != nil {
+func (r *run) loadTarget(ctx context.Context) error {
+	if _, err := r.get(ctx, "Namespace", r.Namespace); err != nil {
 		return err
 	}
-	ns, err := r.get(ctx, "Namespace", r.Namespace)
-	if err != nil {
-		return err
-	}
-	if r.Resume && (r.Digest != digest || r.NamespaceUID != string(ns.GetUID())) {
-		return fmt.Errorf("backup contents or target namespace changed since checkpoint")
-	}
-	r.NamespaceUID, r.Digest = string(ns.GetUID()), digest
 	all, err := r.list(ctx, kindJumpstarter)
 	if err != nil {
 		return err
@@ -198,23 +125,48 @@ func (r *run) preflight(ctx context.Context, digest string) error {
 	if len(all) > 1 || len(all) == 1 && all[0].GetName() != r.name {
 		return fmt.Errorf("conflicting Jumpstarter in %s", r.Namespace)
 	}
-	js := r.items[kindJumpstarter][0]
 	if len(all) == 1 {
-		js = &all[0]
-		if js.GetDeletionTimestamp() != nil {
+		r.js = &all[0]
+		if r.js.GetDeletionTimestamp() != nil {
 			return fmt.Errorf("target Jumpstarter is terminating")
 		}
-	} else if r.Resume && (r.Existed || r.Next != phasePrepare) {
-		return fmt.Errorf("target Jumpstarter disappeared")
 	} else {
-		js = clean(js)
-		r.log("Would create Jumpstarter/%s using backup baseDomain %q", r.name, value(js, "spec", "baseDomain"))
+		r.js = clean(r.items[kindJumpstarter][0])
+		unstructured.RemoveNestedField(r.js.Object, "metadata", "annotations", restoreReplicas)
+		r.log("Would create Jumpstarter/%s using backup baseDomain %q", r.name, value(r.js, "spec", "baseDomain"))
 	}
-	if !r.Resume {
-		r.Existed = len(all) == 1
-		r.Controller, r.Routers = replicas(js, "controller", 1), replicas(js, "routers", 3)
-		r.Next = phasePrepare
+	r.Controller, r.Routers = replicas(r.js, "controller", 1), replicas(r.js, "routers", 3)
+	if raw, ok := r.js.GetAnnotations()[restoreReplicas]; ok {
+		saved := suspension{Controller: -1, Routers: -1}
+		if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+			return fmt.Errorf("invalid %s annotation on Jumpstarter/%s", restoreReplicas, r.name)
+		}
+		if r.Controller != 0 || (r.Routers != 0 && r.Routers != saved.Routers) {
+			return fmt.Errorf("replicas changed during restore of Jumpstarter/%s", r.name)
+		}
+		r.log("Found an unfinished restore. Confirming will take over using the original replica counts.")
+		r.suspension = saved
 	}
+	if min(r.Controller, r.Routers) < 0 || max(r.Controller, r.Routers) > math.MaxInt32 {
+		return fmt.Errorf("invalid restore replica counts on Jumpstarter/%s", r.name)
+	}
+	return nil
+}
+
+func (r *run) preflight(ctx context.Context) error {
+	if r.Verbose {
+		r.log("Checking backup relationships, credentials and CA")
+	}
+	if err := r.loadTarget(ctx); err != nil {
+		return err
+	}
+	if err := r.planResources(ctx); err != nil {
+		return err
+	}
+	if err := r.validateTrust(); err != nil {
+		return err
+	}
+	js := r.js
 	if enabled, _, _ := unstructured.NestedBool(js.Object, "spec", "certManager", "enabled"); !enabled || value(js, "spec", "certManager", "server", "issuerRef", "name") != "" {
 		return fmt.Errorf("restore requires operator-managed self-signed CA")
 	}
@@ -243,7 +195,6 @@ func (r *run) preflight(ctx context.Context, digest string) error {
 }
 
 func (r *run) runPhases(ctx context.Context) error {
-	phases := []string{phasePrepare, "resources", "resume", phaseDone}
 	steps := []struct {
 		description string
 		execute     func(context.Context) error
@@ -252,52 +203,27 @@ func (r *run) runPhases(ctx context.Context) error {
 		{"Restore resources and credentials", r.resources},
 		{"Resume services and verify restored state", r.resume},
 	}
-	start := slices.Index(phases, r.Next)
-	if start < 0 || (r.Phase != PhaseAll && r.Phase != r.Next) {
-		return fmt.Errorf("expected phase %s, got %s", r.Next, r.Phase)
-	}
-	if start == len(steps) {
-		return fmt.Errorf("restore already completed")
-	}
 	r.log("Preflight passed")
 	if r.DryRun {
 		r.section("📄 Dry run")
-		for idx := start; idx < len(steps); idx++ {
-			r.log("[%d/%d] %s", idx+1, len(steps), steps[idx].description)
-			if r.Phase != PhaseAll {
-				break
-			}
+		for idx, step := range steps {
+			r.log("[%d/%d] %s", idx+1, len(steps), step.description)
 		}
 		return nil
 	}
 	if r.Confirm == nil {
 		return fmt.Errorf("restore requires target confirmation")
 	}
-	if err := r.Confirm(r.State); err != nil {
+	if err := r.Confirm(r.Target); err != nil {
 		return err
 	}
-	if err := r.save(); err != nil {
-		return err
-	}
-	r.log("Checkpoint: %s", r.StateFile)
-	for idx := start; idx < len(steps); idx++ {
-		_, _ = fmt.Fprintf(r.out, "\n🔄 [%d/%d] %s\n", idx+1, len(steps), steps[idx].description)
-		if err := steps[idx].execute(ctx); err != nil {
-			return fmt.Errorf("%s failed; checkpoint %s: %w", r.Next, r.StateFile, err)
-		}
-		r.Next = phases[idx+1]
-		if err := r.save(); err != nil {
-			return err
-		}
-		if r.Phase != PhaseAll {
-			break
+	for idx, step := range steps {
+		_, _ = fmt.Fprintf(r.out, "\n🔄 [%d/%d] %s\n", idx+1, len(steps), step.description)
+		if err := step.execute(ctx); err != nil {
+			return fmt.Errorf("restore step %d failed; fix the problem and rerun the same command: %w", idx+1, err)
 		}
 	}
-	if r.Next == phaseDone {
-		_, _ = fmt.Fprintln(r.out, "\n✅ Restore complete")
-	} else {
-		_, _ = fmt.Fprintf(r.out, "\n⏸️  Next phase: %s. Continue with --resume %s\n", r.Next, r.StateFile)
-	}
+	_, _ = fmt.Fprintln(r.out, "\n✅ Restore complete")
 	return nil
 }
 
@@ -308,26 +234,62 @@ func setReplicas(js *object, controller, routers int64) error {
 	return unstructured.SetNestedField(js.Object, routers, "spec", "routers", "replicas")
 }
 
-func (r *run) scale(ctx context.Context, controller, routers int64) error {
+// Write the recovery counts and the scale change in one API operation, using
+// the version checked before confirmation or at the previous handoff.
+func (r *run) scale(ctx context.Context, before *object, controller, routers int64, marker string) error {
 	if r.Verbose {
 		r.log("Setting Jumpstarter/%s replicas: controller=%d routers=%d", r.name, controller, routers)
 	}
-	js, err := r.get(ctx, kindJumpstarter, r.name)
-	if apierrors.IsNotFound(err) && !r.Existed && r.Next == phasePrepare {
-		js = clean(r.items[kindJumpstarter][0])
-		if err := setReplicas(js, 0, 0); err != nil {
-			return err
-		}
-		return r.c.Create(ctx, js)
+	js := before.DeepCopy()
+	if err := setReplicas(js, controller, routers); err != nil {
+		return err
+	}
+	if marker == "" {
+		unstructured.RemoveNestedField(js.Object, "metadata", "annotations", restoreReplicas)
+	} else if err := unstructured.SetNestedField(js.Object, marker, "metadata", "annotations", restoreReplicas); err != nil {
+		return err
+	}
+	var err error
+	if before.GetResourceVersion() == "" {
+		err = r.c.Create(ctx, js)
+	} else {
+		err = r.c.Patch(ctx, js, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 	}
 	if err != nil {
 		return err
 	}
-	before := js.DeepCopy()
-	if err := setReplicas(js, controller, routers); err != nil {
+	if js.GetAnnotations()[restoreReplicas] != marker || replicas(js, "controller", -1) != controller || replicas(js, "routers", -1) != routers {
+		return fmt.Errorf("target Jumpstarter did not retain the requested restore state")
+	}
+	r.js = js
+	return nil
+}
+
+func (r *run) suspend(ctx context.Context) error {
+	// A confirmed retry supersedes the previous attempt, even for identical counts.
+	r.Attempt = rand.Text()
+	marker, err := json.Marshal(r.suspension)
+	if err != nil {
 		return err
 	}
-	return r.c.Patch(ctx, js, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+	return r.scale(ctx, r.js, 0, 0, string(marker))
+}
+
+func (r *run) currentTarget(ctx context.Context) (*object, error) {
+	js, err := r.get(ctx, kindJumpstarter, r.name)
+	if err != nil {
+		return nil, err
+	}
+	if js.GetUID() != r.js.GetUID() || js.GetDeletionTimestamp() != nil ||
+		js.GetAnnotations()[restoreReplicas] != r.js.GetAnnotations()[restoreReplicas] {
+		return nil, fmt.Errorf("target Jumpstarter or restore attempt changed")
+	}
+	for _, component := range []string{"controller", "routers"} {
+		if replicas(js, component, -1) != replicas(r.js, component, -1) {
+			return nil, fmt.Errorf("target %s replica count changed; check GitOps", component)
+		}
+	}
+	return js, nil
 }
 
 func (r *run) until(ctx context.Context, what string, check func(context.Context) (bool, error)) error {
@@ -353,12 +315,12 @@ func (r *run) until(ctx context.Context, what string, check func(context.Context
 }
 
 func (r *run) quiet(ctx context.Context) (bool, error) {
-	js, err := r.get(ctx, kindJumpstarter, r.name)
+	js, err := r.currentTarget(ctx)
 	if err != nil {
 		return false, err
 	}
-	if replicas(js, "controller", 1) != 0 || replicas(js, "routers", 3) != 0 {
-		return false, fmt.Errorf("suspension reverted; check GitOps")
+	if js.GetAnnotations()[restoreReplicas] == "" || replicas(js, "controller", 1) != 0 || replicas(js, "routers", 3) != 0 {
+		return false, fmt.Errorf("target Jumpstarter is not suspended for restore")
 	}
 	deps, err := r.list(ctx, "Deployment")
 	if err != nil {
@@ -399,7 +361,7 @@ func (r *run) stopped(ctx context.Context) error {
 
 func (r *run) prepare(ctx context.Context) error {
 	r.section("Stopping controller and routers through the operator")
-	if err := r.scale(ctx, 0, 0); err != nil {
+	if err := r.suspend(ctx); err != nil {
 		return err
 	}
 	if err := r.until(ctx, "operator to suspend controller and routers", r.quiet); err != nil {
@@ -410,7 +372,21 @@ func (r *run) prepare(ctx context.Context) error {
 	return r.restoreTrust(ctx)
 }
 
-func (r *run) ready(ctx context.Context, name string) error {
+func deploymentReady(d *object, want int64) bool {
+	desired, _, _ := unstructured.NestedInt64(d.Object, "spec", "replicas")
+	gen, _, _ := unstructured.NestedInt64(d.Object, "status", "observedGeneration")
+	if desired != want || gen < d.GetGeneration() {
+		return false
+	}
+	for _, field := range []string{"replicas", "updatedReplicas", "readyReplicas"} {
+		if n, _, _ := unstructured.NestedInt64(d.Object, "status", field); n != desired {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *run) ready(ctx context.Context, name string, want int64) error {
 	err := r.until(ctx, "Deployment/"+name+" readiness", func(ctx context.Context) (bool, error) {
 		d, err := r.get(ctx, "Deployment", name)
 		if apierrors.IsNotFound(err) {
@@ -419,9 +395,15 @@ func (r *run) ready(ctx context.Context, name string) error {
 		if err != nil {
 			return false, err
 		}
-		gen, _, _ := unstructured.NestedInt64(d.Object, "status", "observedGeneration")
-		n, _, _ := unstructured.NestedInt64(d.Object, "status", "readyReplicas")
-		return gen >= d.GetGeneration() && n > 0, nil
+		if !metav1.IsControlledBy(d, r.js) {
+			return false, fmt.Errorf("deployment %s is not managed by the target Jumpstarter", name)
+		}
+		// Jumpstarter currently supports only one controller for gRPC stream coordination.
+		if want > 1 && deploymentReady(d, 1) {
+			r.log("Operator limited Deployment/%s to one replica (requested %d)", name, want)
+			return true, nil
+		}
+		return deploymentReady(d, want), nil
 	})
 	if err == nil {
 		r.log("Deployment/%s is ready", name)
@@ -497,36 +479,36 @@ func (r *run) resume(ctx context.Context) error {
 	if err := r.verifyTrust(ctx); err != nil {
 		return err
 	}
-	js, err := r.get(ctx, kindJumpstarter, r.name)
+	if err := r.verifyResources(ctx, true); err != nil {
+		return err
+	}
+	r.section("Restoring services")
+	js, err := r.currentTarget(ctx)
 	if err != nil {
 		return err
 	}
-	if replicas(js, "controller", 1) == 0 {
-		if err := r.verifyResources(ctx, true); err != nil {
-			return err
-		}
-	}
-	r.section("Restoring services")
-	if replicas(js, "controller", 1) == 0 {
-		r.log("Restoring router replica count to %d while the controller is stopped", r.Routers)
-		if err := r.scale(ctx, 0, r.Routers); err != nil {
-			return err
-		}
+	r.log("Restoring router replica count to %d while the controller is stopped", r.Routers)
+	if err := r.scale(ctx, js, 0, r.Routers, js.GetAnnotations()[restoreReplicas]); err != nil {
+		return err
 	}
 	for i := int64(0); i < r.Routers; i++ {
-		if err := r.ready(ctx, fmt.Sprintf("%s-router-%d", r.name, i)); err != nil {
+		if err := r.ready(ctx, fmt.Sprintf("%s-router-%d", r.name, i), 1); err != nil {
 			return err
 		}
 	}
 	if err := r.verifyTrust(ctx); err != nil {
 		return err
 	}
+	js, err = r.currentTarget(ctx)
+	if err != nil {
+		return err
+	}
 	r.log("Restoring controller replica count to %d", r.Controller)
-	if err := r.scale(ctx, r.Controller, r.Routers); err != nil {
+	if err := r.scale(ctx, js, r.Controller, r.Routers, ""); err != nil {
 		return err
 	}
 	if r.Controller > 0 {
-		if err := r.ready(ctx, r.name+"-controller"); err != nil {
+		if err := r.ready(ctx, r.name+"-controller", r.Controller); err != nil {
 			return err
 		}
 		r.section("Checking endpoint reconciliation and credentials")
