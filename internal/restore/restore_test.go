@@ -127,29 +127,22 @@ func TestGitOpsGuard(t *testing.T) {
 
 func TestGitOpsDestinations(t *testing.T) {
 	js := blank(kindJumpstarter, "js", "lab")
-	js.SetAnnotations(map[string]string{"argocd.argoproj.io/tracking-id": "managed:operator.jumpstarter.dev/Jumpstarter:lab/js"})
-	local := blank("Application", "managed", "argocd")
-	for _, tc := range []struct {
-		server, name string
-		block        bool
-	}{
-		{"https://api.other.example:6443", "", false},
-		{"https://API.lab.example:6443/", "", true},
-		{"https://api-int.lab.example:6443", "", true},
-		{"https://kubernetes.default.svc", "", true},
-		{"https://127.0.0.1:6443", "", true},
-		{"", "alias", true},
-		{"", "", true},
+	// Without a tracking ID the resource list is the only evidence of management.
+	for _, dest := range []map[string]any{
+		{"server": "https://proxy.lab.example:6443"},
+		{"server": "https://api-int.lab.example:6443"},
+		{"server": "https://kubernetes.default.svc"},
+		{"name": "alias"},
 	} {
-		app := blank("Application", "managed", "elsewhere")
+		app := blank("Application", "managed", "argocd")
 		app.Object["spec"] = map[string]any{
-			"destination": map[string]any{"server": tc.server, "name": tc.name},
+			"destination": dest,
 			"syncPolicy":  map[string]any{"automated": map[string]any{}},
 		}
 		app.Object["status"] = map[string]any{"resources": []any{map[string]any{"kind": kindJumpstarter, "namespace": "lab", "name": "js"}}}
-		r := run{c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(local, app).Build()}
+		r := run{c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(app).Build()}
 		r.Namespace, r.Server = "lab", "https://api.lab.example:6443"
-		require.Equal(t, tc.block, r.checkGitOps(t.Context(), js) != nil, "%+v", tc)
+		require.ErrorContains(t, r.checkGitOps(t.Context(), js), "disable auto-sync", "%+v", dest)
 	}
 }
 
@@ -157,6 +150,32 @@ func ownedBy(kind, name string, owner *object) *object {
 	o := blank(kind, name, "lab")
 	o.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(owner, owner.GroupVersionKind())})
 	return o
+}
+
+func TestSuspensionBlockers(t *testing.T) {
+	js := blank(kindJumpstarter, "js", "lab")
+	js.SetUID("live")
+	js.SetAnnotations(map[string]string{restoreReplicas: `{"controller":1,"routers":1,"attempt":"test"}`})
+	require.NoError(t, setReplicas(js, 0, 0))
+	dep := ownedBy("Deployment", "js-controller", js)
+	dep.Object["spec"] = map[string]any{"replicas": int64(0)}
+	pod := func(name, phase string) *object {
+		p := blank("Pod", name, "lab")
+		p.Object["status"] = map[string]any{"phase": phase}
+		return p
+	}
+	builder := fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(js, dep,
+		pod("js-controller-old", "Failed"), pod("js-router-0-old", "Succeeded"), pod("other", "Running"))
+	r := run{js: js, name: "js", c: builder.Build()}
+	r.Namespace = "lab"
+	require.NoError(t, r.stopped(t.Context()))
+	r.c = builder.WithObjects(pod("js-controller-a", "Running"), pod("js-router-0-b", "Pending"),
+		pod("js-controller-c", "Unknown")).Build()
+	err := r.stopped(t.Context())
+	require.ErrorContains(t, err, "Pod/js-controller-a (Running)")
+	require.ErrorContains(t, err, "Pod/js-router-0-b (Pending)")
+	require.ErrorContains(t, err, "Pod/js-controller-c (Unknown)")
+	require.NotContains(t, err.Error(), "old")
 }
 
 func TestSkipExporterSets(t *testing.T) {
@@ -195,6 +214,7 @@ func TestSkipExporterSets(t *testing.T) {
 	}, c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithStatusSubresource(existing, keep).
 		WithObjects(blank("Namespace", "lab", ""), js, dep, existing, liveMember).Build()}
 	r.Namespace = "lab"
+	r.IncludeUnassignedLeases = true
 	require.NoError(t, r.loadTarget(ctx))
 	require.NoError(t, r.planResources(ctx))
 	require.Equal(t, []*object{standalone}, r.items[kindExporter])
@@ -215,15 +235,51 @@ func TestSkipExporterSets(t *testing.T) {
 	require.ErrorContains(t, r.validateResources(), "inconsistent owner Exporter/missing")
 }
 
-func TestKeepActiveTargetLease(t *testing.T) {
-	lease := func(name, board string, ended bool) *object {
+func TestUnassignedLeases(t *testing.T) {
+	expression := func(name, op string) *object {
 		l := blank(kindLease, name, "lab")
-		l.Object["status"] = map[string]any{"exporterRef": map[string]any{"name": board}, "ended": ended}
+		expr := map[string]any{"key": exporterSetLabel, "operator": op}
+		if op == "In" || op == "NotIn" {
+			expr["values"] = []any{"qemu"}
+		}
+		l.Object["spec"] = map[string]any{"selector": map[string]any{"matchExpressions": []any{expr}}}
 		return l
 	}
-	existing := lease("same", "other", false)
-	ended := lease("finished", "free", true)
-	active := lease("in-use", "board", false)
+	pinned := blank(kindLease, "pinned", "lab")
+	pinned.Object["spec"] = map[string]any{"exporterRef": map[string]any{"name": "board"}}
+	ordinary := blank(kindLease, "waiting", "lab")
+	ordinary.Object["spec"] = map[string]any{"selector": map[string]any{"matchLabels": map[string]any{"arch": "arm"}}}
+	notIn := expression("not-in", "NotIn")
+	absent := expression("standalone", "DoesNotExist")
+	exporter := blank(kindExporter, "board", "lab")
+	exporter.SetUID("source")
+	exporter.Object["status"] = map[string]any{"leaseRef": map[string]any{"name": "active"}}
+	assigned := assignedLease("active", "board", false)
+	for _, include := range []bool{false, true} {
+		r := run{items: inventory{
+			kindExporter: {exporter},
+			kindLease:    {assigned, ordinary, pinned, expression("set", "In"), expression("any-set", "Exists"), notIn, absent},
+		}, c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).Build()}
+		r.Namespace, r.IncludeUnassignedLeases = "lab", include
+		require.NoError(t, r.planResources(t.Context()))
+		if include {
+			require.Equal(t, []*object{assigned, ordinary, pinned, notIn, absent}, r.items[kindLease])
+		} else {
+			require.Equal(t, []*object{assigned}, r.items[kindLease])
+		}
+	}
+}
+
+func assignedLease(name, board string, ended bool) *object {
+	l := blank(kindLease, name, "lab")
+	l.Object["status"] = map[string]any{"exporterRef": map[string]any{"name": board}, "ended": ended}
+	return l
+}
+
+func TestKeepActiveTargetLease(t *testing.T) {
+	existing := assignedLease("same", "other", false)
+	ended := assignedLease("finished", "free", true)
+	active := assignedLease("in-use", "board", false)
 	exporter := blank(kindExporter, "board", "lab")
 	exporter.Object["status"] = map[string]any{
 		"leaseRef":   map[string]any{"name": "obsolete"},
@@ -231,17 +287,42 @@ func TestKeepActiveTargetLease(t *testing.T) {
 	}
 	pinned := blank(kindLease, "pinned", "lab")
 	pinned.Object["spec"] = map[string]any{"exporterRef": map[string]any{"name": "board"}}
-	free := lease("available", "free", false)
+	free := assignedLease("available", "free", false)
 	target := blank(kindExporter, "board", "lab")
 	target.Object["status"] = map[string]any{"leaseHooks": map[string]any{"leaseUID": "running"}}
 	r := run{items: inventory{
 		kindExporter: {exporter},
-		kindLease:    {lease("obsolete", "board", false), existing, pinned, free},
+		kindLease:    {assignedLease("obsolete", "board", false), existing, pinned, free},
 	}}
 	require.NoError(t, r.protectLeases(inventory{kindLease: {active, ended, existing}, kindExporter: {target}}))
 	require.Equal(t, []*object{existing, free}, r.items[kindLease])
 	require.Equal(t, "in-use", value(exporter, "status", "leaseRef", "name"))
 	require.Equal(t, "running", value(exporter, "status", "leaseHooks", "leaseUID"))
+}
+
+func TestProtectReassignedAndReleasedLeases(t *testing.T) {
+	a, b, c := blank(kindExporter, "a", "lab"), blank(kindExporter, "b", "lab"), blank(kindExporter, "c", "lab")
+	a.Object["status"] = map[string]any{"leaseRef": map[string]any{"name": "incoming"}}
+	b.Object["status"] = map[string]any{"leaseRef": map[string]any{"name": "moved"}}
+	c.Object["status"] = map[string]any{"leaseRef": map[string]any{"name": "ended"}}
+	target := blank(kindExporter, "a", "lab")
+	target.Object["status"] = map[string]any{"leaseHooks": map[string]any{"leaseUID": "still-active"}}
+	r := run{items: inventory{
+		kindExporter: {a, b, c},
+		kindLease:    {assignedLease("moved", "b", false), assignedLease("incoming", "a", false), assignedLease("ended", "c", false)},
+	}}
+	live := inventory{
+		kindExporter: {target},
+		kindLease:    {assignedLease("moved", "a", false), assignedLease("busy", "b", false), assignedLease("ended", "c", true)},
+	}
+	for range 2 {
+		require.NoError(t, r.protectLeases(live))
+		require.Empty(t, r.items[kindLease])
+		require.Equal(t, "moved", value(a, "status", "leaseRef", "name"))
+		require.Equal(t, "still-active", value(a, "status", "leaseHooks", "leaseUID"))
+		require.Equal(t, "busy", value(b, "status", "leaseRef", "name"))
+		require.Empty(t, value(c, "status", "leaseRef", "name"))
+	}
 }
 
 func TestRestoreClearsEndpointBeforeReconciliation(t *testing.T) {
@@ -298,6 +379,13 @@ func TestPolicyRulesVerified(t *testing.T) {
 		c: fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(target).Build()}
 	r.Namespace = "lab"
 	require.ErrorContains(t, r.verifyResources(t.Context(), true), "spec differs")
+
+	js := blank(kindJumpstarter, "js", "lab")
+	js.SetAnnotations(map[string]string{restoreReplicas: "new attempt"})
+	require.NoError(t, r.c.Create(t.Context(), js))
+	r.name, r.js = "js", js.DeepCopy()
+	r.js.SetAnnotations(map[string]string{restoreReplicas: "old attempt"})
+	require.ErrorContains(t, r.put(t.Context(), policy, false), "restore attempt changed")
 }
 
 func TestIdentityAndOwnership(t *testing.T) {

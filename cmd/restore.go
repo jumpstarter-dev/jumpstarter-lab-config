@@ -14,7 +14,10 @@ import (
 )
 
 func confirmRestore(cmd *cobra.Command, target restore.Target) error {
-	const prompt = "\nContext:   %s\nServer:    %s\nNamespace: %s\nType the context name to confirm restore: "
+	const prompt = "\nContext:   %s\nServer:    %s\nNamespace: %s\n" +
+		"Stop other restores and pause policy sync and credential rotation before continuing.\n" +
+		"Restoring backup credentials can reinstate access revoked since the backup.\n" +
+		"Type the context name to confirm restore: "
 	if _, err := fmt.Fprintf(cmd.OutOrStdout(), prompt, target.Context, target.Server, target.Namespace); err != nil {
 		return fmt.Errorf("restore cancelled: could not display confirmation: %w", err)
 	}
@@ -82,6 +85,8 @@ func init() {
 	f.StringVar(&extract, "extract-only", "", "Extract into a new directory without Kubernetes access")
 	f.StringVar(&o.Context, "context", "", "Target kubeconfig context")
 	f.StringVarP(&o.Namespace, "namespace", "n", "", "Backup and target namespace")
+	f.BoolVar(&o.IncludeUnassignedLeases, "include-unassigned-leases", false,
+		"Also restore leases without an assigned exporter (ExporterSet leases are always skipped)")
 	f.BoolVar(&o.DryRun, "dry-run", false, "Validate backup and target without writing")
 	f.BoolVarP(&o.Verbose, "verbose", "v", false, "Show individual resource operations instead of progress bars")
 	rootCmd.AddCommand(cmd)

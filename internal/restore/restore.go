@@ -26,6 +26,7 @@ type Target struct {
 type Options struct {
 	Target
 	DryRun, Verbose, Progress bool
+	IncludeUnassignedLeases   bool
 	Confirm                   func(Target) error
 }
 
@@ -171,7 +172,7 @@ func (r *run) preflight(ctx context.Context) error {
 		return fmt.Errorf("restore requires operator-managed self-signed CA")
 	}
 	r.log("Jumpstarter/%s: controller=%d routers=%d", r.name, r.Controller, r.Routers)
-	r.log("Backup: %d clients, %d exporters, %d policies, %d leases",
+	r.log("Restore plan: %d clients, %d exporters, %d policies, %d leases",
 		len(r.items[kindClient]), len(r.items[kindExporter]), len(r.items[kindExporterAccessPolicy]), len(r.items[kindLease]))
 	if r.Verbose {
 		r.log("Checking Argo CD sync, operator ownership and CA configuration")
@@ -220,7 +221,7 @@ func (r *run) runPhases(ctx context.Context) error {
 	for idx, step := range steps {
 		_, _ = fmt.Fprintf(r.out, "\n🔄 [%d/%d] %s\n", idx+1, len(steps), step.description)
 		if err := step.execute(ctx); err != nil {
-			return fmt.Errorf("restore step %d failed; fix the problem and rerun the same command: %w", idx+1, err)
+			return fmt.Errorf("restore step %d failed: %w", idx+1, err)
 		}
 	}
 	_, _ = fmt.Fprintln(r.out, "\n✅ Restore complete")
@@ -314,17 +315,17 @@ func (r *run) until(ctx context.Context, what string, check func(context.Context
 	return nil
 }
 
-func (r *run) quiet(ctx context.Context) (bool, error) {
+func (r *run) suspensionBlockers(ctx context.Context) (string, error) {
 	js, err := r.currentTarget(ctx)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if js.GetAnnotations()[restoreReplicas] == "" || replicas(js, "controller", 1) != 0 || replicas(js, "routers", 3) != 0 {
-		return false, fmt.Errorf("target Jumpstarter is not suspended for restore")
+		return "", fmt.Errorf("target Jumpstarter is not suspended for restore")
 	}
 	deps, err := r.list(ctx, "Deployment")
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	controller := false
 	for _, d := range deps {
@@ -333,28 +334,40 @@ func (r *run) quiet(ctx context.Context) (bool, error) {
 		}
 		controller = controller || d.GetName() == r.name+"-controller"
 		if n, ok, _ := unstructured.NestedInt64(d.Object, "spec", "replicas"); !ok || n != 0 {
-			return false, nil
+			return "Deployment/" + d.GetName() + " has not scaled to zero", nil
 		}
+	}
+	if !controller {
+		return "missing Deployment/" + r.name + "-controller", nil
 	}
 	pods, err := r.list(ctx, "Pod")
 	if err != nil {
-		return false, err
+		return "", err
 	}
+	var blockers []string
 	for _, p := range pods {
-		if strings.HasPrefix(p.GetName(), r.name+"-controller-") || strings.HasPrefix(p.GetName(), r.name+"-router-") {
-			return false, nil
+		if !strings.HasPrefix(p.GetName(), r.name+"-controller-") && !strings.HasPrefix(p.GetName(), r.name+"-router-") {
+			continue
 		}
+		phase := value(&p, "status", "phase")
+		if phase == "Failed" || phase == "Succeeded" {
+			continue
+		}
+		if phase == "" {
+			phase = "Unknown"
+		}
+		blockers = append(blockers, fmt.Sprintf("Pod/%s (%s)", p.GetName(), phase))
 	}
-	return controller, nil
+	return strings.Join(blockers, ", "), nil
 }
 
 func (r *run) stopped(ctx context.Context) error {
-	ok, err := r.quiet(ctx)
+	blockers, err := r.suspensionBlockers(ctx)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return fmt.Errorf("controller and routers must remain suspended")
+	if blockers != "" {
+		return fmt.Errorf("controller and routers must remain suspended: %s", blockers)
 	}
 	return nil
 }
@@ -364,7 +377,18 @@ func (r *run) prepare(ctx context.Context) error {
 	if err := r.suspend(ctx); err != nil {
 		return err
 	}
-	if err := r.until(ctx, "operator to suspend controller and routers", r.quiet); err != nil {
+	var blockers string
+	err := r.until(ctx, "operator to suspend controller and routers", func(ctx context.Context) (bool, error) {
+		pending, err := r.suspensionBlockers(ctx)
+		if err == nil {
+			blockers = pending
+		}
+		return pending == "", err
+	})
+	if err != nil {
+		if blockers != "" {
+			return fmt.Errorf("%w; blocked by %s", err, blockers)
+		}
 		return err
 	}
 	r.log("Controller and router pods stopped")
@@ -475,11 +499,8 @@ func (r *run) reconciled(ctx context.Context) error {
 }
 
 func (r *run) resume(ctx context.Context) error {
-	r.section("Checking restored trust and resource state")
+	r.section("Checking restored trust")
 	if err := r.verifyTrust(ctx); err != nil {
-		return err
-	}
-	if err := r.verifyResources(ctx, true); err != nil {
 		return err
 	}
 	r.section("Restoring services")
@@ -497,6 +518,11 @@ func (r *run) resume(ctx context.Context) error {
 		}
 	}
 	if err := r.verifyTrust(ctx); err != nil {
+		return err
+	}
+	// Router startup can take minutes. Check policy rules and stored resources
+	// just before handing reconciliation back to the controller.
+	if err := r.verifyResources(ctx, true); err != nil {
 		return err
 	}
 	js, err = r.currentTarget(ctx)

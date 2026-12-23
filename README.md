@@ -56,11 +56,15 @@ export PATH="${HOME}/.local/bin:${PATH}"
 `restore` takes a local `backup.sh` archive or an extracted directory. Use a
 trusted backup, an existing namespace, a running Jumpstarter operator with
 replica suspension support, and cert-manager with the operator's self-signed CA.
+Run one restore at a time. Pause `apply`, credential rotation and other writers
+until verification finishes. Restoring old credentials can reinstate access
+revoked since the backup; review the snapshot before using it.
+
 Disable automatic sync and self-healing on the relevant Argo CD Applications.
-Restore checks both plain and namespace-prefixed tracking IDs. It skips
-Applications with a different explicit API host, but checks named destinations
-and in-cluster aliases. If the Argo CD Application API is absent, it skips this
-check. Read errors still block restore.
+Restore checks resource lists and both plain and namespace-prefixed tracking
+IDs. Different API hostnames can point to the same cluster, so a hostname
+difference alone does not exclude a matching Application. If the Argo CD
+Application API is absent, restore skips this check. Read errors still block it.
 
 After preflight, each live invocation displays the context, API server and
 namespace. Type the exact context name and press Enter to proceed. `--dry-run`
@@ -97,20 +101,28 @@ decrypts archives in memory. Extracted files contain plaintext credentials.
 2. **Restore resources.** Restore imports clients, standalone exporters, access
    policies, credential Secrets and leases. It remaps owners and refuses to
    overwrite another owner's credentials. **ExporterSet members, their Secrets
-   and their leases are skipped**, including pending leases targeting a set.
-   An active target lease absent from the backup takes precedence over a
-   conflicting backup lease. Unrelated objects are not pruned. The controller
-   may reattach exporter ownership to imported leases after startup.
-3. **Restart and verify.** Restore checks the stored resources and policies,
-   starts the routers, then restores the controller count and removes the
+   and their leases are always skipped.** Unrelated objects are not pruned.
+3. **Restart and verify.** Restore starts the routers, checks stored resources
+   and policy rules, then restores the controller count and removes the
    annotation in one write. Previously suspended components stay suspended.
    Restore checks the operator's Deployment rollout and waits for the controller
    to republish client and exporter endpoints before verifying credentials.
 
-After an interruption, stop the previous invocation, fix the reported problem
-and **rerun the same command**, even from a different machine. Restore repeats
-all checks and writes using the saved counts. If the backup CA has entered its
-renewal window, supply a corrected backup on retry. There is no automatic rollback.
+By default, restore only imports leases with an assigned exporter
+(`status.exporterRef.name`). A requested exporter in `spec.exporterRef` is
+not an assignment. Use `--include-unassigned-leases` to restore pending requests
+too. Both modes skip leases targeting ExporterSets, including selectors that
+require the set membership label. Active target assignments take precedence
+over conflicting backup leases. Restore also skips leases already released or
+ended on the target. The controller may reattach exporter ownership after startup.
+
+After an interruption, stop the previous invocation. If the Jumpstarter still
+has `jumpstarter.dev/restore-replicas`, fix the problem and **rerun the same
+command**, even from another machine. Restore repeats the checks and writes
+using the saved counts. If the backup CA is within its renewal window, supply
+a corrected backup. Once the annotation is gone, check the running services
+before starting another restore: rerunning replays the backup, including
+credentials and policies. There is no automatic rollback.
 
 While suspended, credential data must match the backup exactly. After startup,
 the SHA-256 digest of the decoded backup token must match the rotated Secret's

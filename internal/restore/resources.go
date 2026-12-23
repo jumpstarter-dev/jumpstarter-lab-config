@@ -6,8 +6,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"maps"
-	"net"
-	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -90,9 +88,23 @@ func belongsToSet(o *object, members map[string]bool) bool {
 			return true
 		}
 	}
-	return o.GetKind() == kindLease && (members[value(o, "status", "exporterRef", "name")] ||
+	if o.GetKind() != kindLease {
+		return false
+	}
+	if members[value(o, "status", "exporterRef", "name")] ||
 		members[value(o, "spec", "exporterRef", "name")] || value(o, "status", "exporterSetRef", "name") != "" ||
-		value(o, "spec", "selector", "matchLabels", exporterSetLabel) != "")
+		value(o, "spec", "selector", "matchLabels", exporterSetLabel) != "" {
+		return true
+	}
+	// In and Exists require membership. NotIn and DoesNotExist can match standalone exporters.
+	expressions, _, _ := unstructured.NestedSlice(o.Object, "spec", "selector", "matchExpressions")
+	for _, expr := range expressions {
+		m, _ := expr.(map[string]any)
+		if m["key"] == exporterSetLabel && (m["operator"] == "In" || m["operator"] == "Exists") {
+			return true
+		}
+	}
+	return false
 }
 
 // ExporterSets provision their own members. Exclude the whole relationship
@@ -116,22 +128,50 @@ func (r *run) skipExporterSets(live inventory) {
 		before := len(r.items[kind])
 		r.items[kind] = slices.DeleteFunc(r.items[kind], func(o *object) bool { return skip[kind][o.GetName()] })
 		if n := before - len(r.items[kind]); n > 0 {
-			r.log("Skipping %d %s objects associated with ExporterSets", n, kind)
+			r.log("Skipping ExporterSet resources: %s=%d", kind, n)
 		}
 	}
 }
 
+func leaseEnded(l *object) bool {
+	ended, _, _ := unstructured.NestedBool(l.Object, "status", "ended")
+	return ended || l.GetLabels()["jumpstarter.dev/lease-ended"] == "true"
+}
+
 // Lease status is authoritative: the controller may not have copied the
-// assignment to the exporter yet. Read it after suspension (or during dry run).
+// assignment to the exporter yet. Check both at preflight and after suspension.
 func (r *run) protectLeases(live inventory) error {
+	// Exclude releases and reassignments first. A matching name alone cannot
+	// exempt a live lease from protecting the exporter it actually holds.
+	r.items[kindLease] = slices.DeleteFunc(r.items[kindLease], func(l *object) bool {
+		target := live.find(kindLease, l.GetName())
+		if target == nil {
+			return false
+		}
+		released, _, _ := unstructured.NestedBool(target.Object, "spec", "release")
+		if released || leaseEnded(target) {
+			r.log("Skipping Lease/%s: already released or ended on target", l.GetName())
+			return true
+		}
+		if name := value(target, "status", "exporterRef", "name"); name != "" && name != value(l, "status", "exporterRef", "name") {
+			r.log("Skipping Lease/%s: assigned to a different target Exporter/%s", l.GetName(), name)
+			return true
+		}
+		return false
+	})
 	busy := map[string]string{}
 	for _, lease := range live[kindLease] {
 		exporter := value(lease, "status", "exporterRef", "name")
-		ended, _, _ := unstructured.NestedBool(lease.Object, "status", "ended")
-		if exporter != "" && !ended && lease.GetLabels()["jumpstarter.dev/lease-ended"] != "true" &&
-			r.items.find(kindLease, lease.GetName()) == nil {
-			busy[exporter] = lease.GetName()
+		if exporter == "" || leaseEnded(lease) || r.items.find(kindLease, lease.GetName()) != nil {
+			continue
 		}
+		// If the target already has duplicate assignments, keep its current reference.
+		if prev := busy[exporter]; prev != "" {
+			if e := live.find(kindExporter, exporter); e != nil && value(e, "status", "leaseRef", "name") == prev {
+				continue
+			}
+		}
+		busy[exporter] = lease.GetName()
 	}
 	r.items[kindLease] = slices.DeleteFunc(r.items[kindLease], func(l *object) bool {
 		exporter := value(l, "status", "exporterRef", "name")
@@ -147,9 +187,12 @@ func (r *run) protectLeases(live inventory) error {
 	for _, e := range r.items[kindExporter] {
 		active := busy[e.GetName()]
 		if active == "" {
-			continue
-		}
-		if err := unstructured.SetNestedField(e.Object, active, "status", "leaseRef", "name"); err != nil {
+			ref := value(e, "status", "leaseRef", "name")
+			if ref == "" || r.items.find(kindLease, ref) != nil {
+				continue
+			}
+			unstructured.RemoveNestedField(e.Object, "status", "leaseRef")
+		} else if err := unstructured.SetNestedField(e.Object, active, "status", "leaseRef", "name"); err != nil {
 			return err
 		}
 		// Hook progress belongs to the running lease, not the skipped one.
@@ -173,6 +216,15 @@ func (r *run) planResources(ctx context.Context) error {
 		return err
 	}
 	r.skipExporterSets(live)
+	if !r.IncludeUnassignedLeases {
+		before := len(r.items[kindLease])
+		r.items[kindLease] = slices.DeleteFunc(r.items[kindLease], func(l *object) bool {
+			return value(l, "status", "exporterRef", "name") == ""
+		})
+		if n := before - len(r.items[kindLease]); n > 0 {
+			r.log("Unassigned leases skipped: %d (use --include-unassigned-leases to restore them)", n)
+		}
+	}
 	r.items[kindSecret] = slices.DeleteFunc(r.items[kindSecret], func(s *object) bool {
 		return !credential(s) && !r.trustSecret(s.GetName())
 	})
@@ -186,10 +238,7 @@ func (r *run) planResources(ctx context.Context) error {
 			}
 		}
 	}
-	if r.DryRun {
-		return r.protectLeases(live)
-	}
-	return nil
+	return r.protectLeases(live)
 }
 
 const migrated = "jumpstarter.dev/migrated-uid"
@@ -329,6 +378,12 @@ func (r *run) put(ctx context.Context, src *object, status bool) error {
 			detail += fmt.Sprintf(" (owner: %s/%s)", owner.Kind, owner.Name)
 		}
 		r.log("%s %s/%s%s", action, o.GetKind(), o.GetName(), detail)
+	}
+	// Check after reading the policy's resource version, not just before the batch.
+	if o.GetKind() == kindExporterAccessPolicy {
+		if _, err := r.currentTarget(ctx); err != nil {
+			return err
+		}
 	}
 	if create {
 		err = r.c.Create(ctx, o)
@@ -549,24 +604,6 @@ func (r *run) verifyResources(ctx context.Context, suspended bool) error {
 	return nil
 }
 
-// Only compare explicit API hosts. Named destinations, in-cluster aliases
-// and local proxies may still point to the target.
-func clusterHost(server string) string {
-	u, err := url.Parse(server)
-	if err != nil || u.Scheme != "https" || u.User != nil || strings.Trim(u.Path, "/") != "" {
-		return ""
-	}
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if !strings.Contains(host, ".") || net.ParseIP(host) != nil || host == "kubernetes.default" || strings.HasPrefix(host, "kubernetes.default.svc") {
-		return ""
-	}
-	// OpenShift exposes the same API through internal and external DNS.
-	if domain, ok := strings.CutPrefix(host, "api-int."); ok {
-		return "api." + domain
-	}
-	return host
-}
-
 func (r *run) checkGitOps(ctx context.Context, js *object) error {
 	apps, err := r.list(ctx, "Application")
 	if err != nil {
@@ -578,12 +615,9 @@ func (r *run) checkGitOps(ctx context.Context, js *object) error {
 	}
 	tracking, _, _ := strings.Cut(js.GetAnnotations()["argocd.argoproj.io/tracking-id"], ":")
 	found := tracking == ""
-	target := clusterHost(r.Server)
+	// Different API hostnames can be aliases for the same cluster. A URL
+	// mismatch alone cannot rule out a managing Application.
 	for _, app := range apps {
-		dest := clusterHost(value(&app, "spec", "destination", "server"))
-		if target != "" && dest != "" && dest != target && value(&app, "spec", "destination", "name") == "" {
-			continue
-		}
 		// Argo CD prefixes Applications outside its own namespace.
 		matches := tracking == app.GetName() || tracking == app.GetNamespace()+"_"+app.GetName()
 		found = found || matches
