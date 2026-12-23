@@ -25,11 +25,6 @@ readonly timer_prefix=jumpstarter-drain-
 readonly backstop_delay=600
 # How long after a drain that succeeded the exporters are released if the reboot does not come
 readonly release_delay=600
-# How long an exporter has to run before it gets the signal: while it starts, it can miss it
-readonly startup_grace=60
-
-# When each exporter that got the signal had started, by unit
-declare -A signaled=()
 
 # release lets every exporter that a drain holds restart, and starts it.
 release() {
@@ -51,32 +46,21 @@ arm_release() {
 	systemd-run --quiet --collect --unit="$1" --on-active="$2" /usr/bin/bash "$script_copy" release
 }
 
-# signal asks the exporter of a unit to exit once it is not leased.
+# signal asks the exporter of a unit to exit once it is not leased. "jmp run" would pass SIGHUP on to
+# the processes that its drivers run, such as QEMU, which die of it. So only its child gets the
+# signal, the process that serves the leases. A repeated signal changes nothing there.
 signal() {
-	local unit=$1 found
-	local -a containers
-	if [[ ! -e /etc/containers/systemd/${unit%.service}.container ]]; then
-		systemctl kill --kill-whom=main --signal=SIGHUP -- "$unit"
-		return
+	local unit=$1 main
+	if [[ -e /etc/containers/systemd/${unit%.service}.container ]]; then
+		# Podman labels the container of a quadlet with its unit, whatever the container is called
+		main=$(podman ps --filter "label=PODMAN_SYSTEMD_UNIT=$unit" --format '{{.Pid}}') || return
+		# The container is gone a moment before its unit stops
+		[[ -n $main ]] || return
+	else
+		main=$(systemctl show --property=MainPID --value -- "$unit") || return
 	fi
-	# Podman labels the container of a quadlet with its unit, whatever the container is called
-	found=$(podman ps --quiet --filter "label=PODMAN_SYSTEMD_UNIT=$unit") || return
-	[[ -n $found ]] || return
-	mapfile -t containers <<<"$found"
-	podman kill --signal HUP -- "${containers[@]}" >/dev/null
-}
-
-# signal_once signals the exporter of an active unit unless it did so since the exporter started. The
-# exporter passes the signal on to the processes that its drivers run, such as QEMU, which die of it:
-# signaling a leased exporter again would break its lease.
-signal_once() {
-	local unit=$1 started uptime
-	started=$(systemctl show --property=ActiveEnterTimestampMonotonic --value -- "$unit") || return
-	[[ ${signaled[$unit]-} != "$started" ]] || return 0
-	read -r uptime _ </proc/uptime
-	((${uptime%.*} - started / 1000000 >= startup_grace)) || return 0
-	signal "$unit" || return
-	signaled[$unit]=$started
+	# As PID 1 of a container, "jmp run" also has the orphans of its drivers as children
+	pkill --signal HUP --parent "$main" --full 'jmp run'
 }
 
 active_state() {
@@ -122,7 +106,8 @@ drain() {
 			state=$(active_state "$unit") || state=unknown
 			case $state in
 			inactive | failed) continue ;;
-			active) signal_once "$unit" || echo "signaling $unit failed" >&2 ;;
+			# Again on every look, because an exporter that is starting can miss the signal
+			active) signal "$unit" || echo "signaling $unit failed" >&2 ;;
 			esac
 			pending+=("$unit")
 		done

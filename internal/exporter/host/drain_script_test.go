@@ -36,7 +36,7 @@ func newDrainHost(t *testing.T) drainHost {
 	for _, dir := range []string{"state", "entered", "lease", "hup", "timers"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(h.root, "fake", dir), 0o755))
 	}
-	h.write("/proc/uptime", strconv.Itoa(bootedFor)+".00 0.00\n")
+	h.write("/fake/now", strconv.Itoa(bootedFor)+"\n")
 	return h
 }
 
@@ -60,7 +60,7 @@ func (h drainHost) exporter(unit, state string, upFor, leasedFor int) {
 // run runs the script with the paths of the host moved below the root of the fake one.
 func (h drainHost) run(env []string, args ...string) (string, error) {
 	h.t.Helper()
-	moved := strings.NewReplacer("/run/", h.root+"/run/", "/etc/", h.root+"/etc/", "/proc/", h.root+"/proc/").Replace(drainScript)
+	moved := strings.NewReplacer("/run/", h.root+"/run/", "/etc/", h.root+"/etc/").Replace(drainScript)
 	h.write("/drain.sh", drainFakes+moved)
 	cmd := exec.Command("bash", append([]string{filepath.Join(h.root, "drain.sh")}, args...)...)
 	cmd.Env = append(append(os.Environ(), "FAKE_ROOT="+h.root), env...)
@@ -77,21 +77,14 @@ func (h drainHost) state(unit string) string {
 	return strings.TrimSpace(string(content))
 }
 
-// hangups returns when the script sent SIGHUP, in seconds since it started.
-func (h drainHost) hangups() []int {
+// elapsed returns how long the script ran on the clock of the fake host, in seconds.
+func (h drainHost) elapsed() int {
 	h.t.Helper()
-	content, err := os.ReadFile(filepath.Join(h.root, "fake/hup-sent"))
-	if os.IsNotExist(err) {
-		return nil
-	}
+	content, err := os.ReadFile(filepath.Join(h.root, "fake/now"))
 	require.NoError(h.t, err)
-	var times []int
-	for _, line := range strings.Fields(string(content)) {
-		uptime, err := strconv.Atoi(line)
-		require.NoError(h.t, err)
-		times = append(times, uptime-bootedFor)
-	}
-	return times
+	now, err := strconv.Atoi(strings.TrimSpace(string(content)))
+	require.NoError(h.t, err)
+	return now - bootedFor
 }
 
 // timers returns the armed timers without the ID of the drain, with the seconds after which they fire.
@@ -124,8 +117,9 @@ func TestDrainHoldsIdleExportersUntilTheReboot(t *testing.T) {
 	assert.Equal(t, map[string]string{"release": "600"}, h.timers())
 }
 
-// The exporter passes SIGHUP on to the tools that its drivers run, such as QEMU, and they die of it.
-func TestDrainSignalsALeasedExporterOnce(t *testing.T) {
+// The fakes only accept SIGHUP for the process that serves the lease: "jmp run" would pass it on to the
+// processes that its drivers run, such as QEMU, and they die of it.
+func TestDrainWaitsForTheLeaseOfAnExporter(t *testing.T) {
 	for name, container := range map[string]bool{"service": false, "container": true} {
 		t.Run(name, func(t *testing.T) {
 			h := newDrainHost(t)
@@ -137,20 +131,19 @@ func TestDrainSignalsALeasedExporterOnce(t *testing.T) {
 			stderr, err := h.run(nil, "drain", "600")
 			require.NoError(t, err, stderr)
 
-			assert.Equal(t, []int{0}, h.hangups())
+			assert.Equal(t, 300, h.elapsed())
 			assert.Equal(t, "failed", h.state(drainUnit))
 		})
 	}
 }
 
-func TestDrainWaitsUntilAnExporterIsReadyForTheSignal(t *testing.T) {
+func TestDrainRepeatsTheSignalThatAStartingExporterMissed(t *testing.T) {
 	h := newDrainHost(t)
 	h.exporter(drainUnit, "active", 2, 0)
 
 	stderr, err := h.run(nil, "drain", "3600")
 	require.NoError(t, err, stderr)
 
-	assert.Len(t, h.hangups(), 1)
 	assert.Equal(t, "failed", h.state(drainUnit))
 }
 
